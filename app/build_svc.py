@@ -111,11 +111,13 @@ class BuildService(BaseService):
         :rtype: string, string
         """
         self._purge_build_directory(executor.language)
-        await self._stage_docker_directory(env, executor)
-        self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor))
-        self._check_errors(executor.language)
-        self._stage_payload(executor.language, executor.build_target)
-        self._purge_build_directory(executor.language)
+        try:
+            await self._stage_docker_directory(env, executor)
+            self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor))
+            self._check_errors(executor.language)
+            self._stage_payload(executor.language, executor.build_target)
+        finally:
+            self._purge_build_directory(executor.language)
         executor.additional_info['built'] = True
         executor.additional_info['build_error'] = False
 
@@ -141,7 +143,7 @@ class BuildService(BaseService):
             self.build_envs[language] = data[0] if isinstance(data, list) else data
 
     async def _stage_build_dir(self, language):
-        """Create a build directory for a particular language
+        """Create a build directory for a particular language, or empty the one that is there
 
         :param language: Language to create directory for
         :type language: string
@@ -150,29 +152,42 @@ class BuildService(BaseService):
         if not os.path.exists(build_dir):
             os.mkdir(build_dir)
             self.log.debug('Build directory created for %s', language)
+        else:
+            self._purge_build_directory(language)
 
     def _stage_payload(self, language, payload):
         """Move Docker-built payload to Caldera payload directory
 
         Adds special rules:
         - Appends .exe to .donut files.
+        - Only stages a regular file that is directly in the language build directory.
 
         :param language: Language the payload was built for
         :param language: string
         :param payload: Payload name
         :param payload: string
         """
+        if os.path.basename(payload) != payload or payload in ('', '.', '..'):
+            self.log.warning('Build target %r is not a plain file name, not staging it', payload)
+            return
         src = os.path.join(self.build_directory, language, payload)
         dst = os.path.join(self.payloads_directory, payload)
         if dst.endswith('.donut'):
             dst = '{}.exe'.format(dst)
-        if os.path.isfile(dst):
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            self._empty_folder(dst)
+            os.rmdir(dst)
+        elif os.path.lexists(dst):
             os.remove(dst)
-        if os.path.exists(src):
+        if self._is_regular_file(src):
             shutil.move(src=src, dst=dst)
+        elif os.path.lexists(src):
+            self.log.warning('Build output %r is not a regular file, not staging it', payload)
 
     async def _stage_docker_directory(self, env, executor):
         """Create code file and references in Docker build directory
+
+        A reference has to be a regular file, like a payload.
 
         :param env: Build environment settings
         :type env: dict
@@ -188,6 +203,8 @@ class BuildService(BaseService):
             if self.is_uuid4(payload):
                 payload_name, _ = self.file_svc.get_payload_name_from_uuid(payload)
             _, src = await self.file_svc.find_file_path(payload_name)
+            if not src or not self._is_regular_file(src):
+                raise FileNotFoundError('No regular file found for reference {!r}'.format(payload))
             dst = os.path.join(self.build_directory, executor.language)
             shutil.copy(src=src, dst=dst)
 
@@ -197,11 +214,51 @@ class BuildService(BaseService):
         :param language: Language to clear build directory for
         :type language: string
         """
-        for root, dirs, files in os.walk(os.path.join(self.build_directory, language)):
-            for f in files:
-                os.remove(os.path.join(root, f))
-            for d in dirs:
-                shutil.rmtree(os.path.join(root, d))
+        self._empty_folder(os.path.join(self.build_directory, language))
+
+    def _empty_folder(self, folder):
+        """Remove everything in a folder, read-only folders included. Links are removed, not followed.
+
+        Folders inside other folders are moved up first, because their path can be too long to use.
+
+        :param folder: Path of the folder to empty
+        :type folder: string
+        """
+        self._unlock_folder(folder)
+        subfolders = [folder]
+        while subfolders:
+            subfolder = subfolders.pop()
+            for entry in list(os.scandir(subfolder)):
+                if entry.is_dir(follow_symlinks=False):
+                    self._unlock_folder(entry.path)
+                    moved = os.path.join(folder, self.generate_name())
+                    os.rename(entry.path, moved)
+                    subfolders.append(moved)
+                else:
+                    os.remove(entry.path)
+            if subfolder != folder:
+                os.rmdir(subfolder)
+
+    @staticmethod
+    def _unlock_folder(folder):
+        """Give the owner of a folder full access to it, if the server cannot list or change it
+
+        :param folder: Path of the folder
+        :type folder: string
+        """
+        if not os.access(folder, os.R_OK | os.W_OK | os.X_OK):
+            os.chmod(folder, os.stat(folder).st_mode | 0o700)
+
+    @staticmethod
+    def _is_regular_file(path):
+        """Tell if there is a regular file at a path. A link is not one, even if it leads to a file.
+
+        :param path: Path to look at
+        :type path: string
+        :return: Whether it is a regular file
+        :rtype: bool
+        """
+        return os.path.isfile(path) and not os.path.islink(path)
 
     def _run_target_docker(self, env, ability, executor, build_command):
         """Run docker container to build ability files
@@ -222,7 +279,14 @@ class BuildService(BaseService):
                                                       volumes={os.path.abspath(
                                                                os.path.join(self.build_directory, executor.language)):
                                                                dict(bind=env['workdir'], mode='rw')}, detach=True)
-        exit_information = container.wait()
+        try:
+            exit_information = container.wait()
+        except BaseException:
+            try:
+                container.kill()
+            except Exception as e:
+                self.log.warning('Container for %s may still write in the build directory: %s', executor.language, e)
+            raise
         self.log.debug('Container for %s (%s/%s) ran for ability ID %s: %s', executor.language, executor.platform,
                        executor.name, ability.ability_id, exit_information)
 
@@ -233,7 +297,7 @@ class BuildService(BaseService):
         :type language: string
         """
         error_log = os.path.join(self.build_directory, language, self.error_file)
-        if os.path.isfile(error_log):
+        if self._is_regular_file(error_log):
             if language == 'csharp':
                 with open(error_log) as f:
                     log_data = json.load(f)
