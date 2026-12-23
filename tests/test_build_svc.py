@@ -670,7 +670,7 @@ class TestNextStart:
         (server / 'plugins' / 'builder').rename(server / 'plugins' / 'moved')
         (server / 'plugins' / 'builder').symlink_to('moved')
         labels = fake_docker.known[0].attrs['Labels']
-        labels.update({name: value.replace('/builder/', '/moved/') for name, value in labels.items()})
+        labels.update({name: value.replace('/plugins/builder/', '/plugins/moved/') for name, value in labels.items()})
         start()
         assert fake_docker.known == []
 
