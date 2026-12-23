@@ -1,5 +1,7 @@
 import contextlib
+import errno
 import fcntl
+import itertools
 import os
 import shlex
 import shutil
@@ -32,7 +34,7 @@ class BuildService(BaseService):
 
         logging.getLogger('docker').setLevel(logging.WARNING)
         self.urllib3_log_level = logging.WARNING
-        self.urllib3_log_level_orig = logging.getLogger('urllib3').getEffectiveLevel()
+        self.urllib3_log_level_orig = logging.getLogger('urllib3').level
         self.docker_client = self._create_docker_client()
 
     async def initialize_code_hook_functions(self):
@@ -240,11 +242,15 @@ class BuildService(BaseService):
         :return: Sentence with the command
         :rtype: string
         """
-        in_the_way = [folder for folder in folders if os.path.lexists(folder) and not os.path.isdir(folder)]
+        moves = []
+        for folder in folders:
+            if os.path.lexists(folder) and not os.path.isdir(folder):
+                free_name = next(name for name in map((folder + '.old{}').format, itertools.count(1))
+                                 if not os.path.lexists(name))
+                moves.append('sudo mv ' + shlex.join([folder, free_name]))
         names = shlex.join(folders)
-        return 'To repair them: ' + ' && '.join(
-            ['sudo mv ' + shlex.join([folder, folder + '.old']) for folder in in_the_way] +
-            ['sudo mkdir -p ' + names, 'sudo chown -R {} {}'.format(os.getuid(), names), 'chmod -R u+rwX ' + names])
+        repairs = ['sudo mkdir -p ' + names, 'sudo chown -R {} {}'.format(os.getuid(), names), 'chmod -R u+rwX ' + names]
+        return 'To repair them: ' + ' && '.join(moves + repairs)
 
     def _remove_old_build_directories(self):
         """Remove the build folders that an earlier run left behind"""
@@ -260,13 +266,14 @@ class BuildService(BaseService):
         Caldera does not use its payloads.
         """
         def refuse(error):
-            if isinstance(error, PermissionError):
-                raise OSError('cannot look for links in {}. {}'.format(
-                              error.filename, self._describe_repair([self.payloads_directory])))
+            # Caldera cannot use a path that leads nowhere or is too long either
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+                raise OSError('cannot look for links in {} ({}). {}'.format(
+                              error.filename, error.strerror, self._describe_repair([self.payloads_directory])))
 
         for root, folders, files in os.walk(self.payloads_directory, onerror=refuse):
             if not os.access(root, os.X_OK):
-                refuse(PermissionError(None, None, root))
+                refuse(PermissionError(errno.EACCES, 'Permission denied', root))
             for path in [os.path.join(root, name) for name in folders + files]:
                 if os.path.islink(path):
                     target = os.readlink(path)
@@ -453,7 +460,7 @@ class BuildService(BaseService):
             container.start()
             exit_information = container.wait(timeout=self.build_time_limit)
             if exit_information['StatusCode'] > 128:
-                raise RuntimeError('the container was killed (exit code {})'.format(exit_information['StatusCode']))
+                raise RuntimeError('exit code {}, as after a kill'.format(exit_information['StatusCode']))
         except Exception as e:
             self.log.error('The build for ability %s failed or took longer than %s seconds: %s', ability.ability_id,
                            self.build_time_limit, e)
@@ -485,8 +492,8 @@ class BuildService(BaseService):
             self._remove_container(container)
 
     def _is_own_container(self, container):
-        """Tell if a container belongs to this installation. Those of older versions have no label, but they have a
-        folder inside the build folder.
+        """Tell if a container belongs to this installation. Those of older versions have no label, but they use the
+        folder that the build folder had for each environment.
 
         :param container: Container to look at
         :type container: Container
@@ -495,10 +502,11 @@ class BuildService(BaseService):
         """
         if self._get_container_label().items() <= (container.attrs.get('Labels') or {}).items():
             return True
-        inside = os.path.join(os.path.realpath(self.build_directory), '')
-        folders = [mount.get('Source') or '' for mount in container.attrs.get('Mounts') or []]
+        old_folders = {(os.path.join(os.path.realpath(self.build_directory), language), env['workdir'])
+                       for language, env in self.get_config(prop='enabled', name='build').items()}
         # Docker Desktop puts /host_mnt in front of the folders of the host
-        return any(os.path.realpath(folder.removeprefix('/host_mnt')).startswith(inside) for folder in folders)
+        return any((os.path.realpath((mount.get('Source') or '').removeprefix('/host_mnt')), mount.get('Destination'))
+                   in old_folders for mount in container.attrs.get('Mounts') or [])
 
     def _remove_container(self, container):
         """Stop and remove a container and its unnamed volumes

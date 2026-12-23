@@ -64,6 +64,9 @@ and the server answers only after that.
 The output of a build becomes a payload if the build command ends with exit code 0. Otherwise the server log shows the
 exit code, and there is no payload.
 
+Keep no files of your own in `plugins/builder/build`: what looks like the folder of an earlier build is removed when the
+server starts.
+
 Payloads have to be regular files. Links in `plugins/builder/payloads` are removed when the server starts, and the server
 log shows where they led to.
 
