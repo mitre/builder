@@ -7,6 +7,7 @@ import ast
 import asyncio
 import contextlib
 import errno
+import fcntl
 import importlib.util
 import inspect
 import logging
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -34,7 +36,7 @@ FILE_MODULES = {'glob', 'io', 'os', 'pathlib', 'shutil', 'tarfile', 'tempfile', 
 # These only answer a question, they neither read nor change a file
 QUESTIONS = {'os.access', 'os.getuid', 'os.readlink', 'os.stat'}
 # If one of these fails, there is nothing left that could clean up after a build
-CLEAN_UP = {'_remove_build_directory', '_remove', '_empty_folder', '_unlock_folder', '_remove_container'}
+CLEAN_UP = {'_remove_build_directory', '_empty_folder', '_unlock_folder', '_remove_container'}
 # Why a container cannot pass anything on to another build with these options. The volumes have a check of their own.
 HARMLESS_OPTIONS = {
     'image': 'containers do not change it',
@@ -109,6 +111,8 @@ class FakeDocker:
         self.process = process
         self.known = []
         self.created = []
+        self.volumes = []
+        self.exit_code = 0
         self.output = lambda folder: None
         self.client = types.SimpleNamespace(images=MagicMock(), containers=types.SimpleNamespace(
             create=self.create, run=self.run, list=self.list))
@@ -118,6 +122,7 @@ class FakeDocker:
         container = FakeContainer(self, options)
         self.known.append(container)
         self.created.append(container)
+        self.volumes.append(container)  # an image can ask for a volume without a name
         return container
 
     def run(self, remove=False, **options):
@@ -126,11 +131,10 @@ class FakeDocker:
         container.start()
         return container
 
-    def list(self, all=False, ignore_removed=False, filters=None):
+    def list(self, all=False, sparse=False):
         self.process.step()
-        labels = dict(label.split('=', 1) for label in (filters or {}).get('label', []))
-        return [container for container in self.known if (all or container.status == 'running')
-                and labels.items() <= container.options.get('labels', {}).items()]
+        assert sparse, 'only a short list works while a container is being removed'
+        return [container for container in self.known if all or container.status == 'running']
 
 
 class FakeContainer:
@@ -142,6 +146,10 @@ class FakeContainer:
         self.status, self.short_id = 'created', uuid4().hex[:12]
         self.folder, = [Path(path) for path, volume in options['volumes'].items()
                         if volume['bind'] == options['working_dir']]
+        self.attrs = dict(Labels=options.get('labels'),
+                          Mounts=[dict(Type='volume', Source='/var/lib/docker/volumes/1/_data')] +
+                                 [dict(Type='bind', Source=path) for path in options['volumes']])
+        self.seen = 0
 
     def start(self):
         self.docker.process.step()
@@ -150,26 +158,45 @@ class FakeContainer:
     def wait(self, timeout=None):
         self.docker.process.step()
         self.docker.output(self.folder)
+        if self.status == 'removed':
+            return {'StatusCode': 137}
         self.status = 'exited'
         if self.remove_at_end:
             self.docker.known.remove(self)
-        return {'StatusCode': 0}
+        return {'StatusCode': self.docker.exit_code}
 
     def kill(self):
         self.remove(force=True)
 
-    def remove(self, force=False):
+    def remove(self, force=False, v=False):
         self.docker.process.step()
         if not self.can_be_removed or self.status == 'running' and not force:
             raise RuntimeError('this container cannot be removed')
         self.status = 'removed'
         self.docker.known.remove(self)
+        if v:
+            self.docker.volumes.remove(self)
 
     def write_on(self):
-        """Write something else under every name that a build uses, as long as the container runs and has its folder."""
+        """Write something else under every name that a build uses, as long as the container runs and has its folder.
+        Some names are a folder and a link in turn, so what the server has just seen there is always out of date."""
         if self.status == 'running' and self.folder.is_dir():
-            for name in {TARGET, ERROR_LOG, *REFERENCES, *(path.name for path in self.folder.iterdir())}:
+            for name in (TARGET, ERROR_LOG, *REFERENCES):
                 (self.folder / name).write_text(OUTSIDE_TEXT)
+            self.seen += 1
+            for number, (mode, target) in enumerate([(0o755, 'outside'), (0, 'outside/read-only')] * 2):
+                path = self.folder / 'changing-{}'.format(number)
+                if path.is_symlink():
+                    path.unlink()
+                elif path.exists():
+                    path.chmod(0o700)
+                    shutil.rmtree(path)
+                if (self.seen + number // 2) % 2:
+                    path.symlink_to(Path(target).resolve())
+                else:
+                    path.mkdir()
+                    (path / 'file').write_text(OUTSIDE_TEXT)
+                    path.chmod(mode)
 
 
 class FileCalls:
@@ -182,6 +209,19 @@ class FileCalls:
         self.files = [os.path.realpath(file) for file in files]
         self.lines = set()
         self.outside = []
+        self.opened = set()
+
+    def close_all(self):
+        """What the system does when a process ends, however it ends."""
+        while self.opened:
+            os.close(self.opened.pop())
+
+    @staticmethod
+    def path_of(folder):
+        """The path of a folder that is open."""
+        if sys.platform == 'darwin':
+            return os.fsdecode(fcntl.fcntl(folder, fcntl.F_GETPATH, bytes(1024)).rstrip(b'\0'))
+        return os.readlink('/proc/self/fd/{}'.format(folder))
 
     def watch(self, module):
         module.open = self._noted(open)
@@ -200,20 +240,31 @@ class FileCalls:
                 raise PermissionError(errno.EPERM, 'Operation not permitted', args[0])
             if function is open:
                 assert not Path(args[0]).is_fifo(), 'opening a named pipe would never end'
-            for path in args[:1] if function is open else (*args, *kwargs.values()):
+            folders = [folder for name, folder in kwargs.items() if name.endswith('dir_fd')]
+            for number, path in enumerate(args[:1] if function is open else (*args, *kwargs.values())):
+                if function is os.scandir and isinstance(path, int):
+                    path = self.path_of(path)
                 if isinstance(path, (str, os.PathLike)):
-                    self._check(function.__name__, path)
-            return function(*args, **kwargs)
+                    if folders:
+                        path = os.path.join(self.path_of(folders[min(number, len(folders) - 1)]), path)
+                    self._check(function, path, kwargs)
+            result = function(*args, **kwargs)
+            if function is os.open:
+                self.opened.add(result)
+            elif function is os.close:
+                self.opened.remove(args[0])
+            return result
         return call
 
-    def _check(self, function, path):
-        removes = function in ('remove', 'unlink', 'rmdir', 'rmtree')
-        folder, name = os.path.split(os.path.abspath(path))
-        # Removing a link leaves alone what it points to
-        real = os.path.join(os.path.realpath(folder), name) if removes else os.path.realpath(path)
+    def _check(self, function, path, options):
+        removes = function.__name__ in ('remove', 'unlink', 'rmdir', 'rmtree')
+        # Then a link leaves alone what it points to
+        not_followed = removes or function is os.rename or not options.get('follow_symlinks', True)
+        folder, name = os.path.split(os.path.normpath(os.path.abspath(path)))
+        real = os.path.join(os.path.realpath(folder), name) if not_followed else os.path.realpath(path)
         allowed = [str(parent) for parent in Path(real).parents] + ([] if removes else [real])
         if real not in self.files and not set(self.folders) & set(allowed):
-            self.outside.append((function, real))
+            self.outside.append((function.__name__, real))
 
 
 async def find_file_path(name, location=''):
@@ -273,14 +324,19 @@ def fake_docker(process):
 
 @pytest.fixture
 def file_calls(process, server, payloads):
-    return FileCalls(process, folders=[payloads, payloads.with_name('build')],
-                     files=(server / 'plugins' / 'other' / 'payloads').iterdir())
+    calls = FileCalls(process, folders=[payloads, payloads.with_name('build')],
+                      files=(server / 'plugins' / 'other' / 'payloads').iterdir())
+    yield calls
+    calls.close_all()
 
 
 @pytest.fixture
 def start(server, file_calls, fake_docker):
-    """Start the plugin like Caldera does. A second call is the next start of the server."""
-    def _start():
+    """Start the plugin like Caldera does. A second call is the next start of the server, or another server that is
+    started while the first one still runs."""
+    def _start(first_one_still_runs=False):
+        if not first_one_still_runs:
+            file_calls.close_all()
         module = load_build_svc_module(fake_docker.client)
         file_calls.watch(module)
         file_svc = MagicMock(find_file_path=AsyncMock(side_effect=find_file_path))
@@ -295,11 +351,15 @@ def build_svc(start):
     return start()
 
 
-def run_build(svc, fake_docker, output, target=TARGET, language=LANGUAGE, references=REFERENCES, code='source code'):
+def make_executor(target=TARGET, language=LANGUAGE, references=REFERENCES, code='source code', **additional_info):
+    return types.SimpleNamespace(name='sh', platform='linux', language=language, code=code, command=None,
+                                 build_target=target, payloads=list(references), additional_info=additional_info)
+
+
+def run_build(svc, fake_docker, output, exit_code=0, executor=None, **kwargs):
     """Run one whole build; `output` plays the container and writes into the folder of the build."""
-    fake_docker.output = output
-    executor = types.SimpleNamespace(name='sh', platform='linux', language=language, code=code, command=None,
-                                     build_target=target, payloads=list(references), additional_info=dict())
+    fake_docker.output, fake_docker.exit_code = output, exit_code
+    executor = executor or make_executor(**kwargs)
     asyncio.run(svc.generate_ability_execution_method(MagicMock(ability_id='123'), executor))
     return executor
 
@@ -308,11 +368,13 @@ def run_build(svc, fake_docker, output, target=TARGET, language=LANGUAGE, refere
 def build(payloads, build_svc, fake_docker):
     def _build(output, **kwargs):
         before = os.listdir(payloads.with_name('build'))
+        log_level = logging.getLogger('urllib3').getEffectiveLevel()
         try:
             return run_build(build_svc, fake_docker, output, **kwargs)
         finally:
             assert os.listdir(payloads.with_name('build')) == before, 'the build has removed its folder'
-            assert fake_docker.known == [], 'no container is left, however the build ended'
+            assert fake_docker.known == fake_docker.volumes == [], 'nothing is left in Docker, however the build ended'
+            assert logging.getLogger('urllib3').getEffectiveLevel() == log_level
 
     return _build
 
@@ -399,14 +461,26 @@ NOT_FILE_NAMES = ['', '.', '..', '../..', './' + TARGET, TARGET + '/', 'out/' + 
 
 
 def snapshot(server, *apart_from):
-    """Every path of the server with its mode and content, apart from what is in the given folders of the plugin."""
+    """Every path of the server with its mode and content, apart from what is in the given folders of the plugin, and
+    from paths that are too long to use."""
     skipped = {server / 'plugins' / 'builder' / name for name in apart_from}
     paths = []
     for root, dirs, files in os.walk(server):
         paths += [Path(root, name) for name in dirs + files]
         dirs[:] = [name for name in dirs if Path(root, name) not in skipped]
     return {path: (path.lstat().st_mode, os.readlink(path) if path.is_symlink()
-                   else path.is_file() and path.read_bytes()) for path in paths}
+                   else path.is_file() and path.read_bytes()) for path in paths if len(os.fsencode(path)) < 1000}
+
+
+def run_repair(text):
+    """Do what the log says, like an administrator."""
+    command = text.split('To repair them: ')[1]
+    # Everything belongs to this user already, and only root could do it before the folder is open again
+    subprocess.run(['sh', '-ec', 'sudo() { [ "$1" = chown ] || "$@"; }; ' + command], check=True)
+
+
+def is_folder(path):
+    return path.is_dir() and not path.is_symlink()
 
 
 def is_build_output(path):
@@ -465,11 +539,27 @@ class TestStagePayload:
 
     @pytest.mark.parametrize('name', [TARGET, 'payload.donut'])
     @pytest.mark.parametrize('kind', NOT_REGULAR_FILES)
-    def test_whatever_has_the_name_of_the_payload_is_replaced(self, kind, name, build, payloads):
+    def test_whatever_has_the_name_of_the_payload_is_replaced(self, kind, name, build, payloads, server, caplog):
+        """Apart from a folder: that one is not from a build, so it stays with everything in it."""
         staged = payloads / name.replace('.donut', '.donut.exe')
         NOT_REGULAR_FILES[kind](staged)
+        before = snapshot(server)
         build(write_file(name=name), target=name)
-        assert is_build_output(staged)
+        if is_folder(staged):
+            assert snapshot(server) == before
+            assert caplog.text.count('is the name of a folder in plugins/builder/payloads') == 1
+        else:
+            assert is_build_output(staged)
+
+    def test_part_of_a_payload_is_removed(self, build, build_svc, payloads):
+        def disk_is_full(src, dst):
+            Path(dst).write_text(BUILT[:5])
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        with patch.object(type(build_svc)._stage_payload.__globals__['shutil'], 'move', disk_is_full):
+            with pytest.raises(OSError, match='No space left'):
+                build(write_file())
+        assert list(payloads.iterdir()) == []
 
     @pytest.mark.parametrize('target', NOT_FILE_NAMES)
     def test_target_that_is_not_a_file_name_is_refused(self, target, build, payloads, server, caplog):
@@ -555,6 +645,29 @@ class TestNextStart:
         start()
         assert fake_docker.known == containers != []
 
+    @pytest.mark.parametrize('prefix', ['', '/host_mnt'])
+    def test_container_of_an_older_version_is_removed(self, prefix, start, fake_docker, payloads):
+        """It has no label, but it has a folder inside the build folder."""
+        build_dir = payloads.with_name('build')
+        containers = [fake_docker.create(working_dir='/build', volumes={str(folder): dict(bind='/build')}) for folder in
+                      (build_dir / LANGUAGE, build_dir, build_dir.with_name('build-other') / LANGUAGE, payloads.parent)]
+        for container in containers:
+            for mount in container.attrs['Mounts']:
+                mount['Source'] = prefix + mount['Source']
+        start()
+        assert fake_docker.known == containers[1:]
+
+    def test_label_is_the_same_through_a_link(self, start, process, fake_docker, server):
+        with process.interrupted():
+            run_build(start(), fake_docker, process.kill)
+        fake_docker.known[0].attrs['Mounts'] = []
+        (server / 'plugins' / 'builder').rename(server / 'plugins' / 'moved')
+        (server / 'plugins' / 'builder').symlink_to('moved')
+        labels = fake_docker.known[0].attrs['Labels']
+        labels.update({name: value.replace('/builder/', '/moved/') for name, value in labels.items()})
+        start()
+        assert fake_docker.known == []
+
     @pytest.mark.parametrize('call', ['list', 'remove'])
     def test_builds_work_if_docker_cannot_clean_up(self, call, start, process, fake_docker, payloads, caplog):
         with process.interrupted():
@@ -582,6 +695,13 @@ class TestNextStart:
         links = {path: target for path, target in before.items() if target}
         assert links or kind in ('regular file', 'hard link to another build output', 'named pipe',
                                  'folder without access')
+        if kind == 'folder without access' and os.getuid() != 0:
+            with pytest.raises(OSError, match='cannot look for links') as error:
+                start()
+            run_repair(str(error.value))
+            links = {path: os.readlink(path) for path in find_payloads() if os.path.islink(path)}
+            before = find_payloads()
+            assert links
         start()
         assert find_payloads() == {path: target for path, target in before.items() if not target}
         for path, target in links.items():
@@ -605,8 +725,77 @@ class TestNextStart:
         assert [record.getMessage().count('sudo chown') for record in caplog.records] == [1, 1]
         assert (executor.command, executor.payloads) == (None, list(REFERENCES)), 'Caldera skips such an ability'
         folder.chmod(0o755)
-        run_build(svc, fake_docker, write_file())
+        run_build(svc, fake_docker, write_file(), executor=executor)
         assert is_build_output(payloads / TARGET)
+
+
+class TestEveryPayloadIsComplete:
+    """One rule for every way a build can end and everything that can lie in the payloads folder: an agent gets the
+    whole result of a build that ended well, or nothing."""
+
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_exit_code(self, language, build, payloads, caplog):
+        for exit_code in range(1, 256):
+            (payloads / TARGET).write_text('earlier build')
+            executor = make_executor(language=language)
+            caplog.clear()
+            if exit_code > 128:  # a signal ended the build, so another try can work
+                with pytest.raises(RuntimeError, match=str(exit_code)):
+                    build(write_file('part'), exit_code=exit_code, executor=executor)
+                assert not executor.additional_info.get('built') and not executor.command
+                assert (payloads / TARGET).read_text() == 'earlier build'
+            else:
+                build(write_file('part'), exit_code=exit_code, executor=executor)
+                assert not (payloads / TARGET).exists()
+            assert 'exit code {}'.format(exit_code) in caplog.text
+            build(write_file(), executor=make_executor(language=language))
+            assert is_build_output(payloads / TARGET)
+
+    def test_build_with_an_error_is_tried_once(self, build, fake_docker):
+        executor = make_executor()
+        for _ in range(3):
+            build(write_file('part'), exit_code=1, executor=executor)
+        assert len(fake_docker.created) == 1
+
+    @pytest.mark.parametrize('kind', ['missing', *BUILD_OUTPUT])
+    def test_every_ability_that_was_saved_as_built(self, kind, start, fake_docker, payloads):
+        svc = start()
+        if kind != 'missing':
+            BUILD_OUTPUT[kind](payloads / TARGET)
+        executor = make_executor(built='True')
+        for _ in range(3):
+            run_build(svc, fake_docker, write_file(), executor=executor)
+        assert is_build_output(payloads / TARGET) or is_folder(payloads / TARGET)
+        assert len(fake_docker.created) == (kind not in BUILD_OUTPUT or kind in NOT_REGULAR_FILES)
+
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_step_of_a_second_server(self, language, start, process, fake_docker, payloads, server, caplog):
+        """While one server is building, another one starts in the same folder and ends at each of its steps."""
+        svc = start()
+
+        def output(folder):
+            (folder / TARGET).write_text('part')
+            process.steps, process.interrupt_at, process.error = 0, step, Killed
+            with ThreadPoolExecutor(1) as other_server, contextlib.suppress(Killed):
+                other_server.submit(start, first_one_still_runs=True).result()
+            ended.append(process.interrupt_at is None or process.steps < step)
+            process.interrupt_at = process.error = None
+            assert [container.status for container in fake_docker.known] == ['running']
+            (folder / TARGET).write_text(BUILT)
+
+        ended, step = [], 0
+        while not ended or not ended[-1]:
+            step += 1
+            (payloads / 'link').symlink_to('missing')
+            executor = run_build(svc, fake_docker, output, language=language)
+            assert is_build_output(payloads / TARGET) and executor.additional_info['built']
+            with contextlib.suppress(FileNotFoundError):
+                (payloads / 'link').unlink()
+        assert step >= 5
+        assert caplog.text.count('another server uses plugins/builder/build') >= 1
+        caplog.clear()
+        start()
+        assert 'another server' not in caplog.text, 'the lock ends with the server'
 
 
 class TestBuildStaysInItsFolders:
@@ -618,6 +807,7 @@ class TestBuildStaysInItsFolders:
     def build_every_name(kind, language, build, build_svc, payloads):
         """Run a build that leaves `kind` under every name the service uses, with `kind` in the payloads folder too."""
         names = {TARGET, build_svc.error_file}
+        subprocess.run(['chmod', '-R', 'u+rwx', str(payloads)], check=True)
 
         def output(build_dir):
             for path in list(build_dir.iterdir()):
@@ -627,9 +817,11 @@ class TestBuildStaysInItsFolders:
                 BUILD_OUTPUT[kind](build_dir / name)
 
         for path in payloads.iterdir():
-            path.unlink()
+            subprocess.run(['rm', '-r', str(path)], check=True)
         BUILD_OUTPUT[kind](payloads / TARGET)
-        others = set(payloads.iterdir()) - {payloads / TARGET}
+        others = snapshot(payloads)
+        if not is_folder(payloads / TARGET):
+            del others[payloads / TARGET]
         build(output, language=language)
         assert any(name.startswith(build_svc.build_file) for name in names), 'the source file was not found'
         return others
@@ -667,12 +859,16 @@ class TestBuildStaysInItsFolders:
         caplog.set_level(logging.DEBUG)
         before = snapshot(server, 'build', 'payloads')
         others = self.build_every_name(kind, language, build, build_svc, payloads)
-        staged = set() if kind in NOT_REGULAR_FILES else {payloads / TARGET}
-        assert set(payloads.rglob('*')) == others | staged
+        after = snapshot(payloads)
+        if kind not in NOT_REGULAR_FILES:
+            assert is_build_output(after.pop(payloads / TARGET) and payloads / TARGET)
+        assert after == others, 'a build changes nothing in the payloads folder apart from its own payload'
 
         build(write_file(), language=language)
-        assert set(payloads.rglob('*')) == others | {payloads / TARGET}
-        assert all(is_build_output(path) for path in payloads.iterdir())
+        after = snapshot(payloads)
+        if payloads / TARGET not in others:
+            assert is_build_output(after.pop(payloads / TARGET) and payloads / TARGET)
+        assert after == others
         assert snapshot(server, 'build', 'payloads') == before
         assert file_calls.outside == []
         assert 'Container for' in caplog.text and 'not part of the build' not in caplog.text
@@ -803,6 +999,13 @@ class TestBuildStaysInItsFolders:
             self.build_every_name('regular file', language, build, build_svc, payloads)
         for kind in BUILD_OUTPUT:
             self.build_every_name(kind, LANGUAGE, build, build_svc, payloads)
+        with patch.object(type(build_svc)._stage_payload.__globals__['shutil'], 'move', side_effect=OSError('full')):
+            with pytest.raises(OSError, match='full'):
+                build(write_file())
+        build(lambda build_dir: build_dir.chmod(0))
+        (payloads / 'link').symlink_to(TARGET)
+        (payloads.with_name('build') / (build_svc.build_prefix + 'file')).touch()
+        start(first_one_still_runs=True)
         (payloads / 'link').symlink_to(TARGET)
         start()
         operations, _ = find_file_operations()
@@ -865,10 +1068,11 @@ class TestInterruptedRuns:
                     assert later_builds(same_server) == expected
                 assert later_builds() == expected
                 process.others = lambda: None
-                assert fake_docker.known == ([] if can_be_removed else left)
+                assert fake_docker.known == fake_docker.volumes == ([] if can_be_removed else left)
                 if can_be_removed:
                     assert [path for path in payloads.with_name('build').rglob('*') if not path.is_dir()] == []
                 fake_docker.known.clear()
+                fake_docker.volumes.clear()
         assert lived_on > 0 or error is not Killed
 
     def test_every_container_option(self, build, fake_docker, payloads):
@@ -915,8 +1119,8 @@ FOLDER_STATES = {
 
 
 class TestFolderStates:
-    """One rule for every folder of the plugin that the service uses and every state it can be in: the plugin starts,
-    and a build either works or is refused with a reason that names the folder."""
+    """One rule for every folder of the plugin that the service uses and every state it can be in: the server starts,
+    a build either works or is refused with a reason, and it works after the repair that the reason describes."""
 
     @staticmethod
     def find_folders(svc):
@@ -933,18 +1137,33 @@ class TestFolderStates:
             keep = server / 'keep'
             shutil.copytree(server / 'plugins', keep)
             FOLDER_STATES[state](path, file_calls)
+            in_payloads = payloads in (path, *path.parents)
+            can_be_searched = not is_folder(path) or os.access(path, os.R_OK | os.X_OK)
             caplog.clear()
-            executor = run_build(start(), fake_docker, write_file())
-            refusals = [record.getMessage() for record in caplog.records if 'sudo chown' in record.getMessage()]
-            subprocess.run(['chmod', '-R', 'u+rwx', str(server / 'plugins')], check=True)
-            if executor.command:
-                assert is_build_output(payloads / TARGET) and refusals == []
+            try:
+                svc = start()
+            except OSError as e:
+                assert in_payloads and not can_be_searched, 'only this keeps the plugin disabled'
+                file_calls.of_other_user.clear()
+                assert folder in str(e)
+                run_repair(str(e))
+                caplog.clear()
+                svc = start()
             else:
-                assert not is_build_output(payloads / TARGET)
-                assert len(refusals) == 2 and all(folder in refusal for refusal in refusals), 'one per start and build'
+                assert not in_payloads or can_be_searched, 'a link could be in there'
+            executor = run_build(svc, fake_docker, write_file())
+            refusals = [record.getMessage() for record in caplog.records if 'sudo chown' in record.getMessage()]
+            assert len(refusals) == (0 if executor.command else 2), 'one per start and build'
             if state in ('as it was', 'missing', 'link to a folder') or folder not in vars(build_svc).values():
                 assert executor.command, 'nothing is wrong with this one, or nothing needs it'
+            if refusals:
+                file_calls.of_other_user.clear()
+                assert all(folder in refusal for refusal in refusals)
+                run_repair(refusals[1])
+                run_build(svc, fake_docker, write_file(), executor=executor)
+            assert executor.command and is_build_output(payloads / TARGET)
             file_calls.of_other_user.clear()
+            subprocess.run(['chmod', '-R', 'u+rwx', str(server / 'plugins')], check=True)
             subprocess.run(['rm', '-r', str(server / 'plugins')], check=True)
             keep.rename(server / 'plugins')
         assert (server / 'outside' / 'notes').read_text() == 'notes'

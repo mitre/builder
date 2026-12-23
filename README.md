@@ -58,6 +58,12 @@ The user who runs Caldera needs write access to `plugins/builder/build` and `plu
 another user, for example after a run with `sudo`, the server log shows how to repair them, and no ability is built until
 then.
 
+The first start downloads the docker images of all environments in `conf/environments.yml`. They need several gigabytes,
+and the server answers only after that.
+
+The output of a build becomes a payload if the build command ends with exit code 0. Otherwise the server log shows the
+exit code, and there is no payload.
+
 Payloads have to be regular files. Links in `plugins/builder/payloads` are removed when the server starts, and the server
 log shows where they led to.
 

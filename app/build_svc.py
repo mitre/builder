@@ -1,5 +1,7 @@
 import contextlib
+import fcntl
 import os
+import shlex
 import shutil
 import json
 import logging
@@ -25,6 +27,8 @@ class BuildService(BaseService):
         self.error_file = 'error.log'
         self.build_prefix = 'build-'
         self.build_time_limit = 600  # seconds
+        self.build_lock = None
+        self.finished_builds = set()
 
         logging.getLogger('docker').setLevel(logging.WARNING)
         self.urllib3_log_level = logging.WARNING
@@ -46,11 +50,12 @@ class BuildService(BaseService):
         :param executor: Executor to set command and payloads for
         :type executor: Executor
         """
-        if not executor.additional_info.get('built'):
+        if not self._is_built(ability, executor):
             problem = self._find_folder_problem()
             if problem:
                 self.log.error('Not building ability %s. %s', ability.ability_id, problem)
                 return
+            self._lock_build_directory()
             await self._build_executor(ability, executor)
 
             for module in self._get_go_modules(executor):
@@ -64,10 +69,25 @@ class BuildService(BaseService):
     async def stage_enabled_dockers(self):
         """Clear away what an earlier run left behind and start downloading docker images"""
         self._set_urllib3_logging()
-        self._remove_old_containers()
-        self._prepare_folders()
-        await self._download_docker_images()
-        self._unset_urllib3_logging()
+        try:
+            for folder in (self.build_directory, self.payloads_directory):
+                with contextlib.suppress(OSError):
+                    os.makedirs(folder, exist_ok=True)
+            is_only_server = self._lock_build_directory()
+            if is_only_server:
+                self._remove_old_containers()
+            else:
+                self.log.warning('Not clearing away earlier builds: another server uses %s, or it cannot be locked',
+                                 self.build_directory)
+            self._remove_payload_links()
+            problem = self._find_folder_problem()
+            if problem:
+                self.log.error('Abilities are not built. %s', problem)
+            elif is_only_server:
+                self._remove_old_build_directories()
+            await self._download_docker_images()
+        finally:
+            self._unset_urllib3_logging()
 
     """ PRIVATE """
 
@@ -82,9 +102,47 @@ class BuildService(BaseService):
     def _create_docker_client(self):
         """Create docker client from environment"""
         self._set_urllib3_logging()
-        client = docker.from_env()
-        self._unset_urllib3_logging()
-        return client
+        try:
+            return docker.from_env()
+        finally:
+            self._unset_urllib3_logging()
+
+    def _lock_build_directory(self):
+        """Lock the build folder until this server ends, however it ends. A second server in the same folder does not
+        get the lock, so it leaves alone what the first one is building.
+
+        :return: Whether this server has the lock
+        :rtype: bool
+        """
+        if self.build_lock is None:
+            with contextlib.suppress(OSError):
+                folder = os.open(self.build_directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.build_lock = folder
+                finally:
+                    if self.build_lock is None:
+                        os.close(folder)
+        return self.build_lock is not None
+
+    def _is_built(self, ability, executor):
+        """Tell if there is nothing to build. An ability that was saved after a build can have lost its payload since.
+
+        :param ability: Ability of the executor
+        :type ability: Ability
+        :param executor: Executor to look at
+        :type executor: Executor
+        :return: Whether the executor is built
+        :rtype: bool
+        """
+        return bool(executor.additional_info.get('built')) and \
+            (self._get_build_id(ability, executor) in self.finished_builds or
+             self._is_regular_file(self._get_payload_path(executor.build_target)))
+
+    @staticmethod
+    def _get_build_id(ability, executor):
+        """Get what identifies a build in this run of the server"""
+        return ability.ability_id, executor.platform, executor.name, executor.build_target
 
     async def _build_executor(self, ability, executor):
         """Dynamically compile a payload for an ability/executor
@@ -107,8 +165,10 @@ class BuildService(BaseService):
             return
 
         self._set_urllib3_logging()
-        await self._build_executor_with_docker(env, ability, executor)
-        self._unset_urllib3_logging()
+        try:
+            await self._build_executor_with_docker(env, ability, executor)
+        finally:
+            self._unset_urllib3_logging()
 
     async def _build_executor_with_docker(self, env, ability, executor):
         """Dynamically compile executor in Docker, in a folder that no other build ever uses
@@ -126,11 +186,16 @@ class BuildService(BaseService):
         os.mkdir(build_dir)
         try:
             await self._stage_docker_directory(env, executor, build_dir)
-            self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor), build_dir)
+            exit_code = self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor),
+                                                build_dir)
             self._check_errors(executor.language, build_dir)
-            self._stage_payload(build_dir, executor.build_target)
+            if exit_code:
+                self.log.error('The build for ability %s ended with exit code %s, not staging its output',
+                               ability.ability_id, exit_code)
+            self._stage_payload(build_dir, executor.build_target, is_complete=not exit_code)
         finally:
             self._remove_build_directory(build_dir)
+        self.finished_builds.add(self._get_build_id(ability, executor))
         executor.additional_info['built'] = True
         executor.additional_info['build_error'] = False
 
@@ -163,30 +228,45 @@ class BuildService(BaseService):
         folders = [folder for folder in (self.build_directory, self.payloads_directory)
                    if not os.path.isdir(folder) or not os.access(folder, os.R_OK | os.W_OK | os.X_OK)]
         if folders:
-            return 'The builder plugin needs folders that the user who runs Caldera can change. ' \
-                   'To repair them: sudo chown -R {0} {1} && chmod u+rwx {1}'.format(os.getuid(), ' '.join(folders))
+            return 'The builder plugin needs folders that the user who runs Caldera can change. ' + \
+                   self._describe_repair(folders)
 
-    def _prepare_folders(self):
-        """Create the build and payloads folders if needed, and remove what an earlier run left in them"""
-        for folder in (self.build_directory, self.payloads_directory):
-            with contextlib.suppress(OSError):
-                os.makedirs(folder, exist_ok=True)
-        self._remove_payload_links()
-        problem = self._find_folder_problem()
-        if problem:
-            self.log.error('Abilities are not built. %s', problem)
-        else:
-            for name in os.listdir(self.build_directory):
-                # Older versions had one folder for each environment
-                if name.startswith(self.build_prefix) or name in self.get_config(prop='enabled', name='build'):
-                    self._remove_build_directory(os.path.join(self.build_directory, name))
+    @staticmethod
+    def _describe_repair(folders):
+        """Tell how to make folders usable, whatever is wrong with them
+
+        :param folders: Paths of the folders
+        :type folders: List[str]
+        :return: Sentence with the command
+        :rtype: string
+        """
+        in_the_way = [folder for folder in folders if os.path.lexists(folder) and not os.path.isdir(folder)]
+        names = shlex.join(folders)
+        return 'To repair them: ' + ' && '.join(
+            ['sudo mv ' + shlex.join([folder, folder + '.old']) for folder in in_the_way] +
+            ['sudo mkdir -p ' + names, 'sudo chown -R {} {}'.format(os.getuid(), names), 'chmod -R u+rwX ' + names])
+
+    def _remove_old_build_directories(self):
+        """Remove the build folders that an earlier run left behind"""
+        for name in os.listdir(self.build_directory):
+            # Older versions had one folder for each environment
+            if name.startswith(self.build_prefix) or name in self.get_config(prop='enabled', name='build'):
+                self._remove_build_directory(os.path.join(self.build_directory, name))
 
     def _remove_payload_links(self):
         """Remove links from the payloads folder, because payloads have to be regular files
 
-        If a link cannot be removed, the error keeps the plugin disabled, and Caldera does not use its payloads.
+        If a link cannot be removed, or a folder cannot be searched for links, the error keeps the plugin disabled, and
+        Caldera does not use its payloads.
         """
-        for root, folders, files in os.walk(self.payloads_directory):
+        def refuse(error):
+            if isinstance(error, PermissionError):
+                raise OSError('cannot look for links in {}. {}'.format(
+                              error.filename, self._describe_repair([self.payloads_directory])))
+
+        for root, folders, files in os.walk(self.payloads_directory, onerror=refuse):
+            if not os.access(root, os.X_OK):
+                refuse(PermissionError(None, None, root))
             for path in [os.path.join(root, name) for name in folders + files]:
                 if os.path.islink(path):
                     target = os.readlink(path)
@@ -199,29 +279,53 @@ class BuildService(BaseService):
                     self.log.warning('Removed the link %s to %s. Payloads have to be regular files: to use that file, '
                                      'copy it into the folder.', path, target)
 
-    def _stage_payload(self, build_dir, payload):
+    def _get_payload_path(self, payload):
+        """Get the path of a built payload. Donut files get .exe appended.
+
+        :param payload: Payload name
+        :type payload: string
+        :return: Path in the payloads folder
+        :rtype: string
+        """
+        path = os.path.join(self.payloads_directory, payload)
+        return '{}.exe'.format(path) if path.endswith('.donut') else path
+
+    def _stage_payload(self, build_dir, payload, is_complete=True):
         """Move Docker-built payload to Caldera payload directory
 
         Adds special rules:
         - Appends .exe to .donut files.
         - Only stages a regular file that is directly in the folder of the build.
+        - Without such a file, or if the build is not complete, an older payload of that name is removed.
 
         :param build_dir: Folder of the build
         :type build_dir: string
         :param payload: Payload name
         :param payload: string
+        :param is_complete: Whether the build ended without an error
+        :type is_complete: bool
         """
         if os.path.basename(payload) != payload or payload in ('', '.', '..'):
             self.log.warning('Build target %r is not a plain file name, not staging it', payload)
             return
         src = os.path.join(build_dir, payload)
-        dst = os.path.join(self.payloads_directory, payload)
-        if dst.endswith('.donut'):
-            dst = '{}.exe'.format(dst)
+        dst = self._get_payload_path(payload)
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            self.log.warning('Build target %r is the name of a folder in %s, not staging it', payload,
+                             self.payloads_directory)
+            return
         if os.path.lexists(dst):
-            self._remove(dst)
+            os.remove(dst)
+        if not is_complete:
+            return
         if self._is_regular_file(src):
-            shutil.move(src=src, dst=dst)
+            try:
+                shutil.move(src=src, dst=dst)
+            except BaseException:
+                # On another disk this can leave a part of the file
+                with contextlib.suppress(OSError):
+                    os.remove(dst)
+                raise
         elif os.path.lexists(src):
             self.log.warning('Build output %r is not a regular file, not staging it', payload)
 
@@ -257,44 +361,49 @@ class BuildService(BaseService):
         :type build_dir: string
         """
         try:
-            self._remove(build_dir)
-        except OSError as e:
+            if os.path.isdir(build_dir) and not os.path.islink(build_dir):
+                self._empty_folder(build_dir)
+                os.rmdir(build_dir)
+            else:
+                os.remove(build_dir)
+        except (OSError, ValueError, NotImplementedError) as e:
             self.log.warning('Could not remove %s, please remove it: %s', build_dir, e)
-
-    def _remove(self, path):
-        """Remove a file, a link or a folder with everything in it
-
-        :param path: Path to remove
-        :type path: string
-        """
-        if os.path.isdir(path) and not os.path.islink(path):
-            self._empty_folder(path)
-            os.rmdir(path)
-        else:
-            os.remove(path)
 
     def _empty_folder(self, folder):
         """Remove everything in a folder, read-only folders included. Links are removed, not followed.
 
-        Folders inside other folders are moved up first, because their path can be too long to use.
+        A container can still be changing the folder, so this works with opened folders and not with their paths.
+        Folders inside other folders are moved up first, because they can be nested too deep.
 
         :param folder: Path of the folder to empty
         :type folder: string
         """
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         self._unlock_folder(folder)
-        subfolders = [folder]
-        while subfolders:
-            subfolder = subfolders.pop()
-            for entry in list(os.scandir(subfolder)):
-                if entry.is_dir(follow_symlinks=False):
-                    self._unlock_folder(entry.path)
-                    moved = os.path.join(folder, self.generate_name())
-                    os.rename(entry.path, moved)
-                    subfolders.append(moved)
-                else:
-                    os.remove(entry.path)
-            if subfolder != folder:
-                os.rmdir(subfolder)
+        top = os.open(folder, flags)
+        try:
+            subfolders = ['.']
+            while subfolders:
+                subfolder = subfolders.pop()
+                opened = os.open(subfolder, flags, dir_fd=top)
+                try:
+                    with os.scandir(opened) as entries:
+                        found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                    for name, is_folder in found:
+                        if is_folder:
+                            if not os.access(name, os.R_OK | os.W_OK | os.X_OK, dir_fd=opened):
+                                os.chmod(name, 0o700, dir_fd=opened, follow_symlinks=False)
+                            moved = self.generate_name()
+                            os.rename(name, moved, src_dir_fd=opened, dst_dir_fd=top)
+                            subfolders.append(moved)
+                        else:
+                            os.remove(name, dir_fd=opened)
+                finally:
+                    os.close(opened)
+                if subfolder != '.':
+                    os.rmdir(subfolder, dir_fd=top)
+        finally:
+            os.close(top)
 
     @staticmethod
     def _unlock_folder(folder):
@@ -330,6 +439,8 @@ class BuildService(BaseService):
         :type build_command: string
         :param build_dir: Folder of the build
         :type build_dir: string
+        :return: Exit code of the build
+        :rtype: int
         """
         container = self.docker_client.containers.create(image=self.build_envs[executor.language].short_id,
                                                          command=build_command,
@@ -341,6 +452,8 @@ class BuildService(BaseService):
         try:
             container.start()
             exit_information = container.wait(timeout=self.build_time_limit)
+            if exit_information['StatusCode'] > 128:
+                raise RuntimeError('the container was killed (exit code {})'.format(exit_information['StatusCode']))
         except Exception as e:
             self.log.error('The build for ability %s failed or took longer than %s seconds: %s', ability.ability_id,
                            self.build_time_limit, e)
@@ -349,6 +462,7 @@ class BuildService(BaseService):
             self._remove_container(container)
         self.log.debug('Container for %s (%s/%s) ran for ability ID %s: %s', executor.language, executor.platform,
                        executor.name, ability.ability_id, exit_information)
+        return exit_information['StatusCode']
 
     def _get_container_label(self):
         """Get the label that all containers of this installation carry
@@ -360,9 +474,9 @@ class BuildService(BaseService):
 
     def _remove_old_containers(self):
         """Stop and remove containers of this installation that an earlier run left behind"""
-        label = ['{}={}'.format(name, value) for name, value in self._get_container_label().items()]
         try:
-            containers = self.docker_client.containers.list(all=True, ignore_removed=True, filters=dict(label=label))
+            containers = [container for container in self.docker_client.containers.list(all=True, sparse=True)
+                          if self._is_own_container(container)]
         except Exception as e:
             self.log.warning('Could not look for containers of an earlier run: %s', e)
             return
@@ -370,14 +484,32 @@ class BuildService(BaseService):
             self.log.info('Removing container %s of an earlier run', container.short_id)
             self._remove_container(container)
 
+    def _is_own_container(self, container):
+        """Tell if a container belongs to this installation. Those of older versions have no label, but they have a
+        folder inside the build folder.
+
+        :param container: Container to look at
+        :type container: Container
+        :return: Whether it is one of this installation
+        :rtype: bool
+        """
+        if self._get_container_label().items() <= (container.attrs.get('Labels') or {}).items():
+            return True
+        inside = os.path.join(os.path.realpath(self.build_directory), '')
+        folders = [mount.get('Source') or '' for mount in container.attrs.get('Mounts') or []]
+        # Docker Desktop puts /host_mnt in front of the folders of the host
+        return any(os.path.realpath(folder.removeprefix('/host_mnt')).startswith(inside) for folder in folders)
+
     def _remove_container(self, container):
-        """Stop and remove a container. If that fails no other build is affected, and the next start tries again.
+        """Stop and remove a container and its unnamed volumes
+
+        If that fails no other build is affected, and the next start tries again.
 
         :param container: Container to remove
         :type container: Container
         """
         try:
-            container.remove(force=True)
+            container.remove(force=True, v=True)
         except Exception as e:
             self.log.warning('Could not remove container %s, please remove it: %s', container.short_id, e)
 
