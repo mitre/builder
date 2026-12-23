@@ -1,11 +1,12 @@
-"""Tests for how the build service stages build output into the payloads folder.
+"""Tests for how the build service runs builds and stages their output into the payloads folder.
 
-The Docker client and Caldera's base service are replaced by small fakes, so the tests need neither a Docker
-daemon nor a Caldera checkout.
+Docker and Caldera's base service are replaced by small fakes, so the tests need neither a Docker daemon nor a
+Caldera checkout.
 """
 import ast
 import asyncio
 import contextlib
+import errno
 import importlib.util
 import inspect
 import logging
@@ -31,9 +32,18 @@ BUILT = '{"runs": [{"results": []}], "note": "built"}'
 OUTSIDE_TEXT = '{"runs": [{"results": [{"level": "note", "message": "not part of the build"}]}]}'
 FILE_MODULES = {'glob', 'io', 'os', 'pathlib', 'shutil', 'tarfile', 'tempfile', 'zipfile'}
 # These only answer a question, they neither read nor change a file
-QUESTIONS = {'os.access', 'os.getuid', 'os.stat'}
-# If one of these fails, there is nothing left that could empty the build folder
-CLEAN_UP = {'_purge_build_directory', '_empty_folder', '_unlock_folder'}
+QUESTIONS = {'os.access', 'os.getuid', 'os.readlink', 'os.stat'}
+# If one of these fails, there is nothing left that could clean up after a build
+CLEAN_UP = {'_remove_build_directory', '_remove', '_empty_folder', '_unlock_folder', '_remove_container'}
+# Why a container cannot pass anything on to another build with these options. The volumes have a check of their own.
+HARMLESS_OPTIONS = {
+    'image': 'containers do not change it',
+    'command': 'has the names of this build only',
+    'working_dir': 'is a path in the container',
+    'user': 'is the user of the server, so the server can remove what a build writes',
+    'labels': 'tell the next start which containers to remove',
+    'detach': 'the server waits for the container itself',
+}
 NOT_FOR_ROOT = pytest.mark.skipif(os.getuid() == 0, reason='no folder is locked for root')
 
 with open(PLUGIN_DIR / 'conf' / 'environments.yml', encoding='utf-8') as fh:
@@ -57,10 +67,117 @@ class FakeBaseService:
         return uuid4().hex
 
 
+class Killed(BaseException):
+    """The server process does not exist any more."""
+
+
+class ServerProcess:
+    """Counts what the server does with files and with Docker, and can be interrupted at any of these steps."""
+
+    def __init__(self):
+        self.steps = 0
+        self.interrupt_at = self.error = None
+        self.others = lambda: None
+
+    def step(self):
+        """Every step comes here first. Nothing that a killed server does has an effect, not even its clean-up."""
+        self.others()
+        self.steps += 1
+        if self.interrupt_at and (self.steps == self.interrupt_at or
+                                  self.steps > self.interrupt_at and self.error is Killed):
+            raise self.error('the server is interrupted here')
+
+    def kill(self, *_):
+        self.interrupt_at, self.error = self.steps, Killed
+        raise Killed
+
+    @contextlib.contextmanager
+    def interrupted(self, step=None, error=Killed):
+        """Interrupt what is done here at a step, or where it calls `kill`."""
+        self.steps, self.interrupt_at, self.error = 0, step, error
+        try:
+            with contextlib.suppress(error):
+                yield
+        finally:
+            self.interrupt_at = self.error = None
+
+
+class FakeDocker:
+    """Keeps containers like a Docker daemon does: they do not end when the server ends."""
+
+    def __init__(self, process):
+        self.process = process
+        self.known = []
+        self.created = []
+        self.output = lambda folder: None
+        self.client = types.SimpleNamespace(images=MagicMock(), containers=types.SimpleNamespace(
+            create=self.create, run=self.run, list=self.list))
+
+    def create(self, **options):
+        self.process.step()
+        container = FakeContainer(self, options)
+        self.known.append(container)
+        self.created.append(container)
+        return container
+
+    def run(self, remove=False, **options):
+        container = self.create(**options)
+        container.remove_at_end = remove
+        container.start()
+        return container
+
+    def list(self, all=False, ignore_removed=False, filters=None):
+        self.process.step()
+        labels = dict(label.split('=', 1) for label in (filters or {}).get('label', []))
+        return [container for container in self.known if (all or container.status == 'running')
+                and labels.items() <= container.options.get('labels', {}).items()]
+
+
+class FakeContainer:
+    can_be_removed = True
+    remove_at_end = False
+
+    def __init__(self, docker, options):
+        self.docker, self.options = docker, options
+        self.status, self.short_id = 'created', uuid4().hex[:12]
+        self.folder, = [Path(path) for path, volume in options['volumes'].items()
+                        if volume['bind'] == options['working_dir']]
+
+    def start(self):
+        self.docker.process.step()
+        self.status = 'running'
+
+    def wait(self, timeout=None):
+        self.docker.process.step()
+        self.docker.output(self.folder)
+        self.status = 'exited'
+        if self.remove_at_end:
+            self.docker.known.remove(self)
+        return {'StatusCode': 0}
+
+    def kill(self):
+        self.remove(force=True)
+
+    def remove(self, force=False):
+        self.docker.process.step()
+        if not self.can_be_removed or self.status == 'running' and not force:
+            raise RuntimeError('this container cannot be removed')
+        self.status = 'removed'
+        self.docker.known.remove(self)
+
+    def write_on(self):
+        """Write something else under every name that a build uses, as long as the container runs and has its folder."""
+        if self.status == 'running' and self.folder.is_dir():
+            for name in {TARGET, ERROR_LOG, *REFERENCES, *(path.name for path in self.folder.iterdir())}:
+                (self.folder / name).write_text(OUTSIDE_TEXT)
+
+
 class FileCalls:
     """Notes every call the service makes to a file function: the line of the call and where its paths lead."""
 
-    def __init__(self, folders, files):
+    def __init__(self, process, folders, files):
+        self.process = process
+        self.of_other_user = set()
         self.folders = [os.path.realpath(folder) for folder in folders]
         self.files = [os.path.realpath(file) for file in files]
         self.lines = set()
@@ -78,6 +195,9 @@ class FileCalls:
         def call(*args, **kwargs):
             caller = sys._getframe(1)
             self.lines.add((os.path.realpath(caller.f_code.co_filename), caller.f_lineno))
+            self.process.step()
+            if function is os.chmod and os.path.realpath(args[0]) in self.of_other_user:
+                raise PermissionError(errno.EPERM, 'Operation not permitted', args[0])
             if function is open:
                 assert not Path(args[0]).is_fifo(), 'opening a named pipe would never end'
             for path in args[:1] if function is open else (*args, *kwargs.values()):
@@ -106,10 +226,10 @@ async def find_file_path(name, location=''):
     return None, None
 
 
-def load_build_svc_module():
+def load_build_svc_module(client):
     """Import app/build_svc.py with stand-ins for the modules it takes from Docker and from Caldera."""
     stubs = {name: types.ModuleType(name) for name in ('docker', 'app', 'app.utility', 'app.utility.base_service')}
-    stubs['docker'].from_env = MagicMock()
+    stubs['docker'].from_env = lambda: client
     stubs['app.utility.base_service'].BaseService = FakeBaseService
     spec = importlib.util.spec_from_file_location('builder_build_svc', PLUGIN_DIR / 'app' / 'build_svc.py')
     module = importlib.util.module_from_spec(spec)
@@ -142,36 +262,57 @@ def payloads(server):
 
 
 @pytest.fixture
-def file_calls(server, payloads):
-    return FileCalls(folders=[payloads, payloads.with_name('build')],
+def process():
+    return ServerProcess()
+
+
+@pytest.fixture
+def fake_docker(process):
+    return FakeDocker(process)
+
+
+@pytest.fixture
+def file_calls(process, server, payloads):
+    return FileCalls(process, folders=[payloads, payloads.with_name('build')],
                      files=(server / 'plugins' / 'other' / 'payloads').iterdir())
 
 
 @pytest.fixture
-def build_svc(server, file_calls):
-    module = load_build_svc_module()
-    file_calls.watch(module)
-    svc = module.BuildService(services=dict(file_svc=MagicMock(find_file_path=AsyncMock(side_effect=find_file_path))))
-    asyncio.run(svc.stage_enabled_dockers())
-    return svc
+def start(server, file_calls, fake_docker):
+    """Start the plugin like Caldera does. A second call is the next start of the server."""
+    def _start():
+        module = load_build_svc_module(fake_docker.client)
+        file_calls.watch(module)
+        file_svc = MagicMock(find_file_path=AsyncMock(side_effect=find_file_path))
+        svc = module.BuildService(services=dict(file_svc=file_svc))
+        asyncio.run(svc.stage_enabled_dockers())
+        return svc
+    return _start
 
 
 @pytest.fixture
-def build(payloads, build_svc):
-    """Run one whole build; `output` plays the container and writes into the build folder."""
-    def _build(output, target=TARGET, language=LANGUAGE, references=REFERENCES):
-        build_dir = payloads.with_name('build')
-        container = build_svc.docker_client.containers.run.return_value
-        container.wait.side_effect = lambda: output(build_dir / language)
-        executor = types.SimpleNamespace(name='sh', platform='linux', language=language, code='source code',
-                                         command=None, build_target=target, payloads=list(references),
-                                         additional_info=dict())
+def build_svc(start):
+    return start()
+
+
+def run_build(svc, fake_docker, output, target=TARGET, language=LANGUAGE, references=REFERENCES, code='source code'):
+    """Run one whole build; `output` plays the container and writes into the folder of the build."""
+    fake_docker.output = output
+    executor = types.SimpleNamespace(name='sh', platform='linux', language=language, code=code, command=None,
+                                     build_target=target, payloads=list(references), additional_info=dict())
+    asyncio.run(svc.generate_ability_execution_method(MagicMock(ability_id='123'), executor))
+    return executor
+
+
+@pytest.fixture
+def build(payloads, build_svc, fake_docker):
+    def _build(output, **kwargs):
+        before = os.listdir(payloads.with_name('build'))
         try:
-            asyncio.run(build_svc.generate_ability_execution_method(MagicMock(ability_id='123'), executor))
+            return run_build(build_svc, fake_docker, output, **kwargs)
         finally:
-            assert set(os.listdir(build_dir)) == set(ENVIRONMENTS), 'a build leaves nothing beside the build folders'
-            if language in ENVIRONMENTS:
-                assert os.listdir(build_dir / language) == [], 'the build folder is empty, however the build ended'
+            assert os.listdir(payloads.with_name('build')) == before, 'the build has removed its folder'
+            assert fake_docker.known == [], 'no container is left, however the build ended'
 
     return _build
 
@@ -374,20 +515,98 @@ class TestBuildFolder:
         build(write_file('second'), language=language)
         assert (payloads / TARGET).read_text() == 'second'
 
-    def test_container_is_stopped_if_the_server_does_not_wait_for_it(self, build, build_svc):
-        container = build_svc.docker_client.containers.run.return_value
-        build(write_file())
-        container.kill.assert_not_called()
-        container.kill.side_effect = OSError('no connection')
-        with pytest.raises(KeyboardInterrupt):
-            build(stop(KeyboardInterrupt))
-        container.kill.assert_called_once_with()
+    def test_build_has_a_time_limit(self, build, build_svc):
+        with patch.object(FakeContainer, 'wait', side_effect=OSError('timed out')) as wait:
+            with pytest.raises(OSError, match='timed out'):
+                build(write_file())
+        assert wait.call_args.kwargs == dict(timeout=build_svc.build_time_limit)
+        assert build_svc.build_time_limit > 0
 
     def test_reference_that_is_a_link_is_refused(self, build, payloads, server):
         (payloads / 'reference.dll').symlink_to(server / 'outside' / TARGET)
         with pytest.raises(FileNotFoundError, match='reference.dll'):
             build(copy_reference, language='csharp')
         assert not (payloads / TARGET).exists()
+
+
+class TestNextStart:
+
+    def test_container_that_lives_on_is_removed(self, start, process, fake_docker, payloads):
+        with process.interrupted():
+            run_build(start(), fake_docker, process.kill)
+        assert [container.status for container in fake_docker.known] == ['running']
+        start()
+        assert fake_docker.known == []
+
+    def test_every_build_has_a_folder_of_its_own(self, build, fake_docker):
+        build(write_file())
+        build(write_file())
+        first, second = [container.folder for container in fake_docker.created]
+        assert first != second
+
+    def test_container_of_another_installation_stays(self, start, process, fake_docker, tmp_path_factory, monkeypatch):
+        with process.interrupted():
+            run_build(start(), fake_docker, process.kill)
+        containers = list(fake_docker.known)
+        other = tmp_path_factory.mktemp('other')
+        for folder in ('build', 'payloads'):
+            (other / 'plugins' / 'builder' / folder).mkdir(parents=True)
+        monkeypatch.chdir(other)
+        start()
+        assert fake_docker.known == containers != []
+
+    @pytest.mark.parametrize('call', ['list', 'remove'])
+    def test_builds_work_if_docker_cannot_clean_up(self, call, start, process, fake_docker, payloads, caplog):
+        with process.interrupted():
+            run_build(start(), fake_docker, process.kill)
+        failing = fake_docker.client.containers if call == 'list' else FakeContainer
+        with patch.object(failing, call, side_effect=OSError('no connection')):
+            svc = start()
+        assert caplog.text.count('no connection') == 1
+        run_build(svc, fake_docker, write_file())
+        assert is_build_output(payloads / TARGET)
+
+    @pytest.mark.parametrize('folder', ['', 'folder'])
+    @pytest.mark.parametrize('kind', BUILD_OUTPUT)
+    def test_payloads_are_regular_files_after_a_start(self, kind, folder, start, payloads, server, caplog):
+        (payloads / folder).mkdir(exist_ok=True)
+        (payloads / folder / 'ordinary').write_text('ordinary')
+        BUILD_OUTPUT[kind](payloads / folder / TARGET)
+
+        def find_payloads():
+            """Look through the folder like Caldera does, with the folders that a path leads to."""
+            paths = [os.path.join(root, name) for root, folders, files in os.walk(payloads) for name in folders + files]
+            return {path: os.path.islink(path) and os.readlink(path) for path in paths}
+
+        before = find_payloads()
+        links = {path: target for path, target in before.items() if target}
+        assert links or kind in ('regular file', 'hard link to another build output', 'named pipe',
+                                 'folder without access')
+        start()
+        assert find_payloads() == {path: target for path, target in before.items() if not target}
+        for path, target in links.items():
+            assert '{} to {}.'.format(os.path.relpath(path, server), target) in caplog.text
+        assert caplog.text.count('Removed the link') == len(links)
+        assert (server / 'outside' / TARGET).read_text() == OUTSIDE_TEXT
+
+    @NOT_FOR_ROOT
+    def test_plugin_stays_disabled_while_a_link_cannot_be_removed(self, start, file_calls, payloads):
+        (payloads / 'link').symlink_to('missing')
+        of_other_user(payloads, file_calls)
+        with pytest.raises(OSError, match='please remove the link plugins/builder/payloads/link to missing'):
+            start()
+
+    @NOT_FOR_ROOT
+    def test_builds_are_refused_with_a_reason_while_a_folder_is_locked(self, start, fake_docker, payloads, caplog):
+        folder = payloads.with_name('build')
+        folder.chmod(0o500)
+        svc = start()
+        executor = run_build(svc, fake_docker, write_file())
+        assert [record.getMessage().count('sudo chown') for record in caplog.records] == [1, 1]
+        assert (executor.command, executor.payloads) == (None, list(REFERENCES)), 'Caldera skips such an ability'
+        folder.chmod(0o755)
+        run_build(svc, fake_docker, write_file())
+        assert is_build_output(payloads / TARGET)
 
 
 class TestBuildStaysInItsFolders:
@@ -484,13 +703,18 @@ class TestBuildStaysInItsFolders:
         assert file_calls.outside == []
         assert 'not part of the build' not in caplog.text
 
-    def test_every_build_folder_is_empty_after_a_start(self, build_svc, payloads):
+    def test_folders_of_earlier_builds_are_gone_after_a_start(self, start, payloads):
         build_dir = payloads.with_name('build')
-        for language in ENVIRONMENTS:
-            for number, kind in enumerate(BUILD_OUTPUT.values()):
+        prefix = start().build_prefix
+        for number, kind in enumerate(BUILD_OUTPUT.values()):
+            kind(build_dir / (prefix + str(number)))
+            for language in ENVIRONMENTS:
+                (build_dir / language).mkdir(exist_ok=True)
                 kind(build_dir / language / 'left-behind-{}'.format(number))
-        asyncio.run(build_svc.stage_enabled_dockers())
-        assert set(build_dir.rglob('*')) == {build_dir / language for language in ENVIRONMENTS}
+        ordinary = build_dir / 'ordinary'
+        ordinary.touch()
+        start()
+        assert {path for path in build_dir.rglob('*') if not path.name.startswith('other-')} == {ordinary}
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_step_that_fails(self, language, build, build_svc):
@@ -520,6 +744,7 @@ class TestBuildStaysInItsFolders:
                                                          server, caplog):
         """The references are looked up in all plugins, so what is left behind in this one can be found first."""
         def leave_behind(folder):
+            folder.mkdir(exist_ok=True)
             for name in REFERENCES:
                 BUILD_OUTPUT[kind](folder / name)
 
@@ -527,14 +752,13 @@ class TestBuildStaysInItsFolders:
         before = snapshot(server, 'build', 'payloads')
         if place == 'payloads':
             leave_behind(payloads)
-        languages = list(ENVIRONMENTS)
-        for language, other in zip(languages, languages[1:] + languages[:1]):
+        for language in ENVIRONMENTS:
             if place == 'build':
-                leave_behind(payloads.with_name('build') / other)
+                leave_behind(payloads.with_name('build') / 'other build for {}'.format(language))
             build_svc.file_svc.find_file_path.reset_mock()
             with contextlib.suppress(FileNotFoundError):
                 build(copy_reference, language=language)
-            found = [asyncio.run(find_file_path(*call.args))[1]
+            found = [asyncio.run(find_file_path(*call.args, **call.kwargs))[1]
                      for call in build_svc.file_svc.find_file_path.await_args_list]
             if all(stat.S_ISREG(os.lstat(path).st_mode) for path in found):
                 assert (payloads / TARGET).read_text() in ('reference', BUILT)
@@ -574,13 +798,153 @@ class TestBuildStaysInItsFolders:
         assert snapshot(server) == before
 
     @NOT_FOR_ROOT
-    def test_every_file_operation(self, build, build_svc, file_calls, payloads):
+    def test_every_file_operation(self, build, build_svc, file_calls, payloads, start):
         for language in ENVIRONMENTS:
             self.build_every_name('regular file', language, build, build_svc, payloads)
         for kind in BUILD_OUTPUT:
             self.build_every_name(kind, LANGUAGE, build, build_svc, payloads)
+        (payloads / 'link').symlink_to(TARGET)
+        start()
         operations, _ = find_file_operations()
         not_reached = [(called, path, first) for (path, first, last), called in operations.items()
                        if not any(path == file and first <= line <= last for file, line in file_calls.lines)]
         assert not_reached == [], 'these file operations are not covered by the builds of this test'
         assert file_calls.outside == []
+
+
+class TestInterruptedRuns:
+    """One rule for every step of a run, every way to be interrupted there and every environment: whatever an
+    interrupted run left behind, containers included, does not change a later build."""
+
+    @pytest.mark.parametrize('error', [Killed, KeyboardInterrupt, OSError])
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_step(self, language, error, start, process, fake_docker, payloads, server):
+        def output(folder):
+            (folder / TARGET).write_text('interrupted')
+            for name in REFERENCES:
+                (folder / name).write_text('interrupted')
+            process.step()
+
+        def list_everything(folder):
+            files = sorted((path.name, path.read_text()) for path in folder.iterdir())
+            (folder / TARGET).write_text(str(files))
+
+        def interrupted_run(step=None):
+            with process.interrupted(step, error):
+                svc = start()
+                run_build(svc, fake_docker, output, language=language, code='interrupted')
+            return svc if error is OSError and process.steps > steps_of_start else None
+
+        def later_builds(svc=None):
+            """What two later builds give, after a new start or in the same server, and what they leave."""
+            svc = svc or start()
+            outputs = []
+            for _ in range(2):
+                executor = run_build(svc, fake_docker, list_everything, language=language)
+                outputs.append(((payloads / TARGET).read_text(), executor.command, executor.payloads))
+                (payloads / TARGET).unlink()
+            return outputs, snapshot(server, 'build')
+
+        with process.interrupted():
+            start()
+        steps_of_start = process.steps
+        expected = later_builds()
+        interrupted_run()
+        steps = process.steps
+        assert steps - steps_of_start >= 10
+        lived_on = 0
+        for step in range(1, steps + 1):
+            for can_be_removed in (True, False):
+                same_server = interrupted_run(step)
+                left = [container for container in fake_docker.known if container.status == 'running']
+                lived_on += len(left)
+                for container in left:
+                    container.can_be_removed = can_be_removed
+                process.others = lambda: [container.write_on() for container in left]
+                if same_server:
+                    assert later_builds(same_server) == expected
+                assert later_builds() == expected
+                process.others = lambda: None
+                assert fake_docker.known == ([] if can_be_removed else left)
+                if can_be_removed:
+                    assert [path for path in payloads.with_name('build').rglob('*') if not path.is_dir()] == []
+                fake_docker.known.clear()
+        assert lived_on > 0 or error is not Killed
+
+    def test_every_container_option(self, build, fake_docker, payloads):
+        """An option can connect a container with something outside of it, so every option needs a reason."""
+        for language in ENVIRONMENTS:
+            build(write_file(), language=language)
+            build(write_file(), language=language)
+        assert len(fake_docker.created) == 2 * len(ENVIRONMENTS)
+        folders = [container.options['volumes'] for container in fake_docker.created]
+        assert all(len(volumes) == 1 for volumes in folders), 'a container can only write into the folder of its build'
+        folders = [Path(folder) for volumes in folders for folder in volumes]
+        assert len(set(folders)) == len(folders), 'no folder is used twice'
+        assert {folder.parent for folder in folders} == {payloads.with_name('build')}
+        assert {option for container in fake_docker.created for option in container.options} == \
+            {'volumes', *HARMLESS_OPTIONS}, 'add the reason why a new option is harmless, remove what is not used'
+
+
+def not_writable(mode):
+    def _not_writable(path, file_calls):
+        path.mkdir(exist_ok=True)
+        path.chmod(mode)
+    return _not_writable
+
+
+def of_other_user(path, file_calls):
+    not_writable(0o555)(path, file_calls)
+    file_calls.of_other_user.add(os.path.realpath(path))
+
+
+def replaced_by(kind):
+    def _replaced_by(path, file_calls):
+        shutil.rmtree(path, ignore_errors=True)
+        BUILD_OUTPUT[kind](path)
+    return _replaced_by
+
+
+FOLDER_STATES = {
+    'as it was': lambda path, file_calls: None,
+    'missing': lambda path, file_calls: shutil.rmtree(path, ignore_errors=True),
+    'of another user': of_other_user,
+    **{'mode {:o}'.format(mode): not_writable(mode) for mode in (0o500, 0o300, 0)},
+    **{kind: replaced_by(kind) for kind in BUILD_OUTPUT},
+}
+
+
+class TestFolderStates:
+    """One rule for every folder of the plugin that the service uses and every state it can be in: the plugin starts,
+    and a build either works or is refused with a reason that names the folder."""
+
+    @staticmethod
+    def find_folders(svc):
+        """The folders that the service has, and the folders that a build and older versions make in them."""
+        folders = {value for name, value in vars(svc).items() if name.endswith('_directory')}
+        assert len(folders) >= 2
+        return folders | {os.path.join(folder, name) for folder in folders for name in ('old', LANGUAGE)}
+
+    @pytest.mark.parametrize('state', FOLDER_STATES)
+    def test_every_folder(self, state, start, build_svc, file_calls, fake_docker, payloads, server, caplog):
+        (server / 'outside' / 'notes').write_text('notes')
+        for folder in sorted(self.find_folders(build_svc)):
+            path = server / folder
+            keep = server / 'keep'
+            shutil.copytree(server / 'plugins', keep)
+            FOLDER_STATES[state](path, file_calls)
+            caplog.clear()
+            executor = run_build(start(), fake_docker, write_file())
+            refusals = [record.getMessage() for record in caplog.records if 'sudo chown' in record.getMessage()]
+            subprocess.run(['chmod', '-R', 'u+rwx', str(server / 'plugins')], check=True)
+            if executor.command:
+                assert is_build_output(payloads / TARGET) and refusals == []
+            else:
+                assert not is_build_output(payloads / TARGET)
+                assert len(refusals) == 2 and all(folder in refusal for refusal in refusals), 'one per start and build'
+            if state in ('as it was', 'missing', 'link to a folder') or folder not in vars(build_svc).values():
+                assert executor.command, 'nothing is wrong with this one, or nothing needs it'
+            file_calls.of_other_user.clear()
+            subprocess.run(['rm', '-r', str(server / 'plugins')], check=True)
+            keep.rename(server / 'plugins')
+        assert (server / 'outside' / 'notes').read_text() == 'notes'

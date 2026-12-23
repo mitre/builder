@@ -49,5 +49,15 @@ it using either cmd or PowerShell.
           }
 ```
 
-DLL dependencies can be added by declaring a `payloads` list at the root of the ability.
+DLL dependencies can be added by declaring a `payloads` list at the root of the ability. The files have to be in a
+`payloads` folder.
+
+### Folders
+
+The user who runs Caldera needs write access to `plugins/builder/build` and `plugins/builder/payloads`. If they belong to
+another user, for example after a run with `sudo`, the server log shows how to repair them, and no ability is built until
+then.
+
+Payloads have to be regular files. Links in `plugins/builder/payloads` are removed when the server starts, and the server
+log shows where they led to.
 

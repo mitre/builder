@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import json
@@ -10,6 +11,9 @@ from app.utility.base_service import BaseService
 
 class BuildService(BaseService):
 
+    # Every container carries this label. Its value is the build folder, so each installation finds only its own.
+    CONTAINER_LABEL = 'caldera.builder.build_directory'
+
     def __init__(self, services):
         self.log = self.add_service('build_svc', self)
         self.file_svc = services.get('file_svc')
@@ -19,6 +23,8 @@ class BuildService(BaseService):
         self.build_envs = dict()
         self.build_file = 'code'
         self.error_file = 'error.log'
+        self.build_prefix = 'build-'
+        self.build_time_limit = 600  # seconds
 
         logging.getLogger('docker').setLevel(logging.WARNING)
         self.urllib3_log_level = logging.WARNING
@@ -41,6 +47,10 @@ class BuildService(BaseService):
         :type executor: Executor
         """
         if not executor.additional_info.get('built'):
+            problem = self._find_folder_problem()
+            if problem:
+                self.log.error('Not building ability %s. %s', ability.ability_id, problem)
+                return
             await self._build_executor(ability, executor)
 
             for module in self._get_go_modules(executor):
@@ -52,8 +62,10 @@ class BuildService(BaseService):
                 executor.payloads.append(executor.build_target)
 
     async def stage_enabled_dockers(self):
-        """Start downloading docker images"""
+        """Clear away what an earlier run left behind and start downloading docker images"""
         self._set_urllib3_logging()
+        self._remove_old_containers()
+        self._prepare_folders()
         await self._download_docker_images()
         self._unset_urllib3_logging()
 
@@ -99,7 +111,7 @@ class BuildService(BaseService):
         self._unset_urllib3_logging()
 
     async def _build_executor_with_docker(self, env, ability, executor):
-        """Dynamically compile executor in Docker
+        """Dynamically compile executor in Docker, in a folder that no other build ever uses
 
         :param env: Build environment settings
         :type env: dict
@@ -110,14 +122,15 @@ class BuildService(BaseService):
         :return: Command to run, payload name
         :rtype: string, string
         """
-        self._purge_build_directory(executor.language)
+        build_dir = os.path.join(self.build_directory, self.build_prefix + self.generate_name())
+        os.mkdir(build_dir)
         try:
-            await self._stage_docker_directory(env, executor)
-            self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor))
-            self._check_errors(executor.language)
-            self._stage_payload(executor.language, executor.build_target)
+            await self._stage_docker_directory(env, executor, build_dir)
+            self._run_target_docker(env, ability, executor, self._replace_build_vars(env, executor), build_dir)
+            self._check_errors(executor.language, build_dir)
+            self._stage_payload(build_dir, executor.build_target)
         finally:
-            self._purge_build_directory(executor.language)
+            self._remove_build_directory(build_dir)
         executor.additional_info['built'] = True
         executor.additional_info['build_error'] = False
 
@@ -135,86 +148,130 @@ class BuildService(BaseService):
     async def _download_docker_images(self):
         """Download required docker images"""
         for language, language_data in self.get_config(prop='enabled', name='build').items():
-            await self._stage_build_dir(language=language)
             data = self.docker_client.images.list(name=language_data['docker'])
             if not data:
                 self.log.info('Downloading docker image for builder plugin: %s', language_data['docker'])
                 data = self.docker_client.images.pull(language_data['docker'])
             self.build_envs[language] = data[0] if isinstance(data, list) else data
 
-    async def _stage_build_dir(self, language):
-        """Create a build directory for a particular language, or empty the one that is there
+    def _find_folder_problem(self):
+        """Check that the server can work in the build and payloads folders
 
-        :param language: Language to create directory for
-        :type language: string
+        :return: What is wrong and what to do about it, or None if both folders are fine
+        :rtype: string
         """
-        build_dir = os.path.join(self.build_directory, language)
-        if not os.path.exists(build_dir):
-            os.mkdir(build_dir)
-            self.log.debug('Build directory created for %s', language)
-        else:
-            self._purge_build_directory(language)
+        folders = [folder for folder in (self.build_directory, self.payloads_directory)
+                   if not os.path.isdir(folder) or not os.access(folder, os.R_OK | os.W_OK | os.X_OK)]
+        if folders:
+            return 'The builder plugin needs folders that the user who runs Caldera can change. ' \
+                   'To repair them: sudo chown -R {0} {1} && chmod u+rwx {1}'.format(os.getuid(), ' '.join(folders))
 
-    def _stage_payload(self, language, payload):
+    def _prepare_folders(self):
+        """Create the build and payloads folders if needed, and remove what an earlier run left in them"""
+        for folder in (self.build_directory, self.payloads_directory):
+            with contextlib.suppress(OSError):
+                os.makedirs(folder, exist_ok=True)
+        self._remove_payload_links()
+        problem = self._find_folder_problem()
+        if problem:
+            self.log.error('Abilities are not built. %s', problem)
+        else:
+            for name in os.listdir(self.build_directory):
+                # Older versions had one folder for each environment
+                if name.startswith(self.build_prefix) or name in self.get_config(prop='enabled', name='build'):
+                    self._remove_build_directory(os.path.join(self.build_directory, name))
+
+    def _remove_payload_links(self):
+        """Remove links from the payloads folder, because payloads have to be regular files
+
+        If a link cannot be removed, the error keeps the plugin disabled, and Caldera does not use its payloads.
+        """
+        for root, folders, files in os.walk(self.payloads_directory):
+            for path in [os.path.join(root, name) for name in folders + files]:
+                if os.path.islink(path):
+                    target = os.readlink(path)
+                    try:
+                        self._unlock_folder(root)
+                        os.remove(path)
+                    except OSError as e:
+                        raise OSError('payloads have to be regular files, please remove the link {} to {} ({})'.format(
+                                      path, target, e.strerror))
+                    self.log.warning('Removed the link %s to %s. Payloads have to be regular files: to use that file, '
+                                     'copy it into the folder.', path, target)
+
+    def _stage_payload(self, build_dir, payload):
         """Move Docker-built payload to Caldera payload directory
 
         Adds special rules:
         - Appends .exe to .donut files.
-        - Only stages a regular file that is directly in the language build directory.
+        - Only stages a regular file that is directly in the folder of the build.
 
-        :param language: Language the payload was built for
-        :param language: string
+        :param build_dir: Folder of the build
+        :type build_dir: string
         :param payload: Payload name
         :param payload: string
         """
         if os.path.basename(payload) != payload or payload in ('', '.', '..'):
             self.log.warning('Build target %r is not a plain file name, not staging it', payload)
             return
-        src = os.path.join(self.build_directory, language, payload)
+        src = os.path.join(build_dir, payload)
         dst = os.path.join(self.payloads_directory, payload)
         if dst.endswith('.donut'):
             dst = '{}.exe'.format(dst)
-        if os.path.isdir(dst) and not os.path.islink(dst):
-            self._empty_folder(dst)
-            os.rmdir(dst)
-        elif os.path.lexists(dst):
-            os.remove(dst)
+        if os.path.lexists(dst):
+            self._remove(dst)
         if self._is_regular_file(src):
             shutil.move(src=src, dst=dst)
         elif os.path.lexists(src):
             self.log.warning('Build output %r is not a regular file, not staging it', payload)
 
-    async def _stage_docker_directory(self, env, executor):
-        """Create code file and references in Docker build directory
+    async def _stage_docker_directory(self, env, executor, build_dir):
+        """Create code file and references in the folder of the build
 
-        A reference has to be a regular file, like a payload.
+        A reference has to be a payload, and a regular file.
 
         :param env: Build environment settings
         :type env: dict
         :param executor: Executor to be built
         :type executor: Executor
+        :param build_dir: Folder of the build
+        :type build_dir: string
         """
         build_file = '{}.{}'.format(self.build_file, env['extension']) if env.get('extension') else self.build_file
-        with open(os.path.join(self.build_directory, executor.language, build_file), 'w') as f:
+        with open(os.path.join(build_dir, build_file), 'w') as f:
             f.write(executor.code)
 
         for payload in self._get_build_payloads(executor):
             payload_name = payload
             if self.is_uuid4(payload):
                 payload_name, _ = self.file_svc.get_payload_name_from_uuid(payload)
-            _, src = await self.file_svc.find_file_path(payload_name)
+            _, src = await self.file_svc.find_file_path(payload_name, location='payloads')
             if not src or not self._is_regular_file(src):
                 raise FileNotFoundError('No regular file found for reference {!r}'.format(payload))
-            dst = os.path.join(self.build_directory, executor.language)
-            shutil.copy(src=src, dst=dst)
+            shutil.copy(src=src, dst=build_dir)
 
-    def _purge_build_directory(self, language):
-        """Remove all files from language build directory
+    def _remove_build_directory(self, build_dir):
+        """Remove the folder of a build. If that fails no other build is affected, and the next start tries again.
 
-        :param language: Language to clear build directory for
-        :type language: string
+        :param build_dir: Folder of the build
+        :type build_dir: string
         """
-        self._empty_folder(os.path.join(self.build_directory, language))
+        try:
+            self._remove(build_dir)
+        except OSError as e:
+            self.log.warning('Could not remove %s, please remove it: %s', build_dir, e)
+
+    def _remove(self, path):
+        """Remove a file, a link or a folder with everything in it
+
+        :param path: Path to remove
+        :type path: string
+        """
+        if os.path.isdir(path) and not os.path.islink(path):
+            self._empty_folder(path)
+            os.rmdir(path)
+        else:
+            os.remove(path)
 
     def _empty_folder(self, folder):
         """Remove everything in a folder, read-only folders included. Links are removed, not followed.
@@ -260,7 +317,7 @@ class BuildService(BaseService):
         """
         return os.path.isfile(path) and not os.path.islink(path)
 
-    def _run_target_docker(self, env, ability, executor, build_command):
+    def _run_target_docker(self, env, ability, executor, build_command, build_dir):
         """Run docker container to build ability files
 
         :param env: Build environment settings
@@ -271,32 +328,68 @@ class BuildService(BaseService):
         :type executor: Executor
         :param build_command: Command to run on docker container
         :type build_command: string
+        :param build_dir: Folder of the build
+        :type build_dir: string
         """
-        container = self.docker_client.containers.run(image=self.build_envs[executor.language].short_id, remove=True,
-                                                      command=build_command,
-                                                      working_dir=env['workdir'],
-                                                      user=os.getuid(),
-                                                      volumes={os.path.abspath(
-                                                               os.path.join(self.build_directory, executor.language)):
-                                                               dict(bind=env['workdir'], mode='rw')}, detach=True)
+        container = self.docker_client.containers.create(image=self.build_envs[executor.language].short_id,
+                                                         command=build_command,
+                                                         working_dir=env['workdir'],
+                                                         user=os.getuid(),
+                                                         volumes={os.path.abspath(build_dir):
+                                                                  dict(bind=env['workdir'], mode='rw')},
+                                                         labels=self._get_container_label(), detach=True)
         try:
-            exit_information = container.wait()
-        except BaseException:
-            try:
-                container.kill()
-            except Exception as e:
-                self.log.warning('Container for %s may still write in the build directory: %s', executor.language, e)
+            container.start()
+            exit_information = container.wait(timeout=self.build_time_limit)
+        except Exception as e:
+            self.log.error('The build for ability %s failed or took longer than %s seconds: %s', ability.ability_id,
+                           self.build_time_limit, e)
             raise
+        finally:
+            self._remove_container(container)
         self.log.debug('Container for %s (%s/%s) ran for ability ID %s: %s', executor.language, executor.platform,
                        executor.name, ability.ability_id, exit_information)
 
-    def _check_errors(self, language):
+    def _get_container_label(self):
+        """Get the label that all containers of this installation carry
+
+        :return: Name and value of the label
+        :rtype: dict
+        """
+        return {self.CONTAINER_LABEL: os.path.realpath(self.build_directory)}
+
+    def _remove_old_containers(self):
+        """Stop and remove containers of this installation that an earlier run left behind"""
+        label = ['{}={}'.format(name, value) for name, value in self._get_container_label().items()]
+        try:
+            containers = self.docker_client.containers.list(all=True, ignore_removed=True, filters=dict(label=label))
+        except Exception as e:
+            self.log.warning('Could not look for containers of an earlier run: %s', e)
+            return
+        for container in containers:
+            self.log.info('Removing container %s of an earlier run', container.short_id)
+            self._remove_container(container)
+
+    def _remove_container(self, container):
+        """Stop and remove a container. If that fails no other build is affected, and the next start tries again.
+
+        :param container: Container to remove
+        :type container: Container
+        """
+        try:
+            container.remove(force=True)
+        except Exception as e:
+            self.log.warning('Could not remove container %s, please remove it: %s', container.short_id, e)
+
+    def _check_errors(self, language, build_dir):
         """Check for errors which occurred during the build
 
         :param language: Language to check errors for
         :type language: string
+        :param build_dir: Folder of the build
+        :type build_dir: string
         """
-        error_log = os.path.join(self.build_directory, language, self.error_file)
+        error_log = os.path.join(build_dir, self.error_file)
         if self._is_regular_file(error_log):
             if language == 'csharp':
                 with open(error_log) as f:
