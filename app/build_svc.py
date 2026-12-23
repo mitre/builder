@@ -52,6 +52,9 @@ class BuildService(BaseService):
         :param executor: Executor to set command and payloads for
         :type executor: Executor
         """
+        if executor.command == self._build_command_block_syntax(payload=executor.build_target, platform='windows'):
+            # Earlier versions wrote this command for every system, and saving the ability kept it
+            executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
         if not self._is_built(ability, executor):
             problem = self._find_folder_problem()
             if problem:
@@ -64,7 +67,8 @@ class BuildService(BaseService):
                 executor.payloads.remove(module)
 
             if not executor.command:
-                executor.command = self._build_command_block_syntax(payload=executor.build_target)
+                executor.command = self._build_command_block_syntax(payload=executor.build_target,
+                                                                    platform=executor.platform)
             if executor.build_target not in executor.payloads:
                 executor.payloads.append(executor.build_target)
 
@@ -202,15 +206,17 @@ class BuildService(BaseService):
         executor.additional_info['build_error'] = False
 
     @staticmethod
-    def _build_command_block_syntax(payload):
+    def _build_command_block_syntax(payload, platform):
         """Creates the command to run for a given payload
 
         :param payload: Payload name
         :type payload: string
+        :param platform: System of the agent that runs the command
+        :type platform: string
         :return: Agent command to run
         :rtype: string
         """
-        return '.\\{}'.format(payload)
+        return ('.\\{}' if platform == 'windows' else './{}').format(payload)
 
     async def _download_docker_images(self):
         """Download required docker images"""
