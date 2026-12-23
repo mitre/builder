@@ -12,6 +12,7 @@ import importlib.util
 import inspect
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -820,6 +821,62 @@ class TestEveryPayloadIsComplete:
         caplog.clear()
         start()
         assert 'another server' not in caplog.text, 'the lock ends with the server'
+
+
+class TestCommandFitsTheSystem:
+    """One rule for every environment and every system an agent can run on: a command that the plugin writes starts the
+    payload on that system. An agent runs the command in the folder that it put the payload in."""
+
+    # What an agent calls its system. Only Windows has a backslash between a folder and a file.
+    SYSTEMS = ('windows', 'linux', 'darwin', 'freebsd')
+    PROGRAM = '#!/bin/sh\necho started\n'
+
+    @classmethod
+    def starts_payload(cls, system, command, folder):
+        """Tell if a command starts the payload in a folder. For every system but Windows a real shell runs it."""
+        if system == 'windows':
+            return command == '.\\' + TARGET
+        (folder / TARGET).write_text(cls.PROGRAM)
+        (folder / TARGET).chmod(0o700)
+        done = subprocess.run(['sh', '-c', command], cwd=folder, env=dict(PATH='/usr/bin:/bin'), capture_output=True,
+                              text=True, timeout=30)
+        return (done.returncode, done.stdout) == (0, 'started\n')
+
+    @staticmethod
+    def make_executor_for(system, command=None, **options):
+        executor = make_executor(**options)
+        executor.platform, executor.command = system, command
+        return executor
+
+    def test_subjects_are_found(self):
+        words = {word for language, env in ENVIRONMENTS.items()
+                 for word in language.split('_') + re.findall(r'GOOS=(\w+)', env['build_command'])}
+        languages = {'csharp', 'cpp', 'c', 'go', 'x64', 'x86'}
+        assert words - languages <= set(self.SYSTEMS), 'add the system of a new environment'
+        assert len(ENVIRONMENTS) >= 7
+
+    @pytest.mark.parametrize('system', SYSTEMS)
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_system(self, language, system, build, tmp_path_factory):
+        executor = build(write_file(self.PROGRAM), executor=self.make_executor_for(system, language=language))
+        assert TARGET in executor.payloads
+        assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
+
+    @pytest.mark.parametrize('system', SYSTEMS)
+    def test_command_of_the_ability_stays(self, system, build):
+        for command in ('.\\' + TARGET + ' --option', './' + TARGET + ' --option', 'echo ' + TARGET):
+            assert build(write_file(), executor=self.make_executor_for(system, command)).command == command
+
+    @pytest.mark.parametrize('has_payload', [True, False])
+    @pytest.mark.parametrize('system', SYSTEMS)
+    def test_command_that_was_saved_after_an_earlier_build(self, system, has_payload, build, payloads,
+                                                           tmp_path_factory):
+        """Earlier versions wrote the command for Windows on every system, and saving the ability kept it."""
+        if has_payload:
+            (payloads / TARGET).write_text(self.PROGRAM)
+        executor = self.make_executor_for(system, '.\\' + TARGET, built='True')
+        build(write_file(self.PROGRAM), executor=executor)
+        assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
 
 
 class TestBuildStaysInItsFolders:
