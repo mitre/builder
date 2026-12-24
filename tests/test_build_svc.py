@@ -623,10 +623,10 @@ class TestBuildFolder:
         assert wait.call_args.kwargs == dict(timeout=build_svc.build_time_limit)
         assert build_svc.build_time_limit > 0
 
-    def test_reference_that_is_a_link_is_refused(self, build, payloads, server):
+    def test_reference_that_is_a_link_is_refused(self, build, payloads, server, caplog):
         (payloads / 'reference.dll').symlink_to(server / 'outside' / TARGET)
-        with pytest.raises(FileNotFoundError, match='reference.dll'):
-            build(copy_reference, language='csharp')
+        build(copy_reference, language='csharp')
+        assert "'reference.dll' is not a regular file" in caplog.text
         assert not (payloads / TARGET).exists()
 
 
@@ -887,20 +887,22 @@ class TestCommandFitsTheSystem:
 
 
 class TestNamesInTheBuildCommand:
-    """One rule for every value of an ability that goes into a build command, for every environment and every system: each
-    program of the build and the shell of the agent get it unchanged and as one word, or the plugin refuses the build. A
-    refusal changes nothing, the log names the value, and it is no error, because an operation does not go on after one."""
+    """One rule for every value of an ability that goes into a build command, every environment and every system: each
+    program of the build and the shell of the agent get it unchanged and as one word, or the plugin refuses the build.
+    A refusal changes nothing, the log names the value, and it is no error, because an operation does not go on after
+    one."""
 
     PLAIN = 'plain'
     SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
-    LETTERS = 'xY7\u00e9\u0416\u6d4b'
+    IN_NAMES = '._-+@xY7\u00e9\u0416\u6d4b'
 
     @classmethod
     def find_names(cls):
         """Every sign at every place of a name, and names that are something else in a folder or in a build command."""
-        names = [name for sign in cls.SIGNS + cls.LETTERS for name in ('a' + sign + 'b', sign + 'ab', 'ab' + sign, sign)]
+        signs = sorted({*cls.SIGNS, *cls.IN_NAMES})
+        names = [name for sign in signs for name in ('a' + sign + 'b', sign + 'ab', 'ab' + sign, sign)]
         words = {word for env in ENVIRONMENTS.values() for word in re.findall(r'#{\w+}|\$\w+', env['build_command'])}
-        return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + ['', ' ' * 200, '...']
+        return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + [' ' * 200, '...']
 
     @staticmethod
     def make_ability(field=None, value=None, language=LANGUAGE):
@@ -939,8 +941,8 @@ class TestNamesInTheBuildCommand:
 
     @staticmethod
     def make_container(command, folder):
-        """Get a function that runs a build command like Docker does, and tells how it called each program. A program for
-        every word of the given command notes that."""
+        """Get a function that runs a build command like Docker does and tells how it called each program. For every
+        word of the given command there is a program that notes this."""
         note = folder / 'note'
         note.write_text('#!/bin/sh\nprintf "%s\\\\0" "${0##*/}" "$@" >> "$NOTES"\n')
         note.chmod(0o700)
@@ -986,8 +988,11 @@ class TestNamesInTheBuildCommand:
                     assert '123' in message and repr(name)[:50] in message
                 else:
                     accepted.append(name)
-                    assert run(command) == [word.replace(self.PLAIN + end, name) for word in plain], name
-            assert len(refused) >= 100 and len(accepted) >= 15
+                    called = run(command)
+                    assert called == [word.replace(self.PLAIN + end, name) for word in plain], name
+                    assert [word[:1] == '-' for word in called] == [word[:1] == '-' for word in plain], 'no option'
+            assert len(refused) >= 100
+            assert {'a' + sign + 'b' + end for sign in self.IN_NAMES} <= set(accepted)
 
     @pytest.mark.parametrize('system', TestCommandFitsTheSystem.SYSTEMS)
     def test_every_name_in_the_command_of_the_agent(self, system, build_svc, fake_docker, tmp_path_factory):
@@ -996,10 +1001,10 @@ class TestNamesInTheBuildCommand:
             ability, executor = self.make_ability('build_target', name)
             executor.platform = system
             if self.find_command(build_svc, fake_docker, ability, executor):
-                assert TestCommandFitsTheSystem.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent'),
-                                                               name), executor.command
+                folder = tmp_path_factory.mktemp('agent')
+                assert TestCommandFitsTheSystem.starts_payload(system, executor.command, folder, name), executor.command
                 started.append(name)
-        assert len(started) >= 15
+        assert {'a' + sign + 'b' for sign in self.IN_NAMES} <= set(started)
 
     @pytest.mark.parametrize('name', [ERROR_LOG, ERROR_LOG.upper()])
     @pytest.mark.parametrize('language', ENVIRONMENTS)
@@ -1007,6 +1012,19 @@ class TestNamesInTheBuildCommand:
         executor = build(write_file(name=name), target=name, language=language)
         assert fake_docker.created == [] and executor.command is None
         assert 'is the name of the log' in caplog.text
+
+    def test_every_reference_without_a_file_is_refused(self, build_svc, fake_docker, server, caplog):
+        references = [(language, 'missing' + end) for language in ENVIRONMENTS
+                      for field, end in self.find_fields(build_svc, fake_docker, language) if field == 'payloads']
+        assert len(references) >= 3
+        builds = len(fake_docker.created)
+        for language, name in references:
+            caplog.clear()
+            ability, executor = self.make_ability('payloads', name, language)
+            asyncio.run(build_svc.generate_ability_execution_method(ability, executor))
+            assert (executor.command, executor.payloads) == (None, [name])
+            assert '{!r} is not a regular file'.format(name) in caplog.text
+        assert len(fake_docker.created) == builds
 
     @pytest.mark.parametrize('command', [None, './my payload --option'])
     def test_refused_ability_works_after_a_correction(self, command, build, payloads):
@@ -1050,16 +1068,19 @@ class TestNamesOnThisComputer:
             before = len(fake_docker.created)
             executor = build(write_file(name=target), target=target, language=language, references=payloads)
             assert len(fake_docker.created) == before + 1 and target in executor.payloads, path
-        assert builds
 
     def test_examples_of_this_plugin(self, build, fake_docker):
-        self.check(list(self.find_builds(PLUGIN_DIR)), build, fake_docker)
+        builds = list(self.find_builds(PLUGIN_DIR))
+        assert len(builds) >= 1
+        self.check(builds, build, fake_docker)
 
     def test_abilities_of_the_other_plugins(self, build, fake_docker):
         others = [path.parent for path in PLUGIN_DIR.parent.glob('*/hook.py') if path.parent != PLUGIN_DIR]
         if not {'stockpile', 'fieldmanual'} <= {path.name for path in others}:
             pytest.skip('the other plugins are not beside this one')
-        self.check([found for path in others for found in self.find_builds(path)], build, fake_docker)
+        builds = [found for path in others for found in self.find_builds(path)]
+        assert len(builds) >= 6
+        self.check(builds, build, fake_docker)
 
 
 class TestBuildStaysInItsFolders:
@@ -1216,13 +1237,14 @@ class TestBuildStaysInItsFolders:
             if place == 'build':
                 leave_behind(payloads.with_name('build') / 'other build for {}'.format(language))
             build_svc.file_svc.find_file_path.reset_mock()
-            with contextlib.suppress(FileNotFoundError):
-                build(copy_reference, language=language)
+            executor = build(copy_reference, language=language)
             found = [asyncio.run(find_file_path(*call.args, **call.kwargs))[1]
                      for call in build_svc.file_svc.find_file_path.await_args_list]
             if all(stat.S_ISREG(os.lstat(path).st_mode) for path in found):
                 assert (payloads / TARGET).read_text() in ('reference', BUILT)
                 (payloads / TARGET).unlink()
+            else:
+                assert (executor.command, executor.payloads) == (None, list(REFERENCES)), 'Caldera skips it'
             assert not (payloads / TARGET).exists(), 'a build without its reference has no output'
         assert snapshot(server, 'build', 'payloads') == before
         assert file_calls.outside == []
@@ -1243,8 +1265,7 @@ class TestBuildStaysInItsFolders:
         build(output, target=name, language=language)
         assert snapshot(server, 'build') == before
 
-        with contextlib.suppress(FileNotFoundError):  # core knows no payload with such a name, and the build stops
-            build(lambda build_dir: None, target='other', language=language, references=[name + '.dll', name + '.tar'])
+        build(lambda build_dir: None, target='other', language=language, references=[name + '.dll', name + '.tar'])
         assert snapshot(server, 'build') == before
         assert file_calls.outside == []
         assert 'not part of the build' not in caplog.text

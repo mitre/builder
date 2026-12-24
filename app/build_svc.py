@@ -51,8 +51,8 @@ class BuildService(BaseService):
     async def generate_ability_execution_method(self, ability, executor):
         """Set command and payloads for an Ability
 
-        If the plugin refuses to build it, the log says why, and the ability stays as it is. That is no error for
-        Caldera, because an operation does not go on after one. It skips an ability that has no command.
+        If the plugin refuses to build it, the log says why, and the ability stays as it is. This raises nothing then,
+        because an operation does not go on after an error of a plugin. Caldera skips an ability without a command.
 
         :param ability: Ability to set command and payloads for
         :type ability: Ability
@@ -67,7 +67,7 @@ class BuildService(BaseService):
             # Earlier versions wrote this command for every system, and saving the ability kept it
             executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
         if not self._is_built(ability, executor):
-            problem = self._find_folder_problem()
+            problem = self._find_folder_problem() or await self._find_reference_problem(executor)
             if problem:
                 self.log.error('Not building ability %s. %s', ability.ability_id, problem)
                 return
@@ -264,6 +264,18 @@ class BuildService(BaseService):
         """
         return isinstance(name, str) and bool(self.PLAIN_NAME.fullmatch(name))
 
+    async def _find_reference_problem(self, executor):
+        """Check that every reference of an ability has a file
+
+        :param executor: Executor to be built
+        :type executor: Executor
+        :return: What is wrong, or None if there is a file for each
+        :rtype: string
+        """
+        for payload in self._get_build_payloads(executor):
+            if not await self._find_reference(payload):
+                return 'Its payload {!r} is not a regular file in a payloads folder.'.format(payload)
+
     def _find_folder_problem(self):
         """Check that the server can work in the build and payloads folders
 
@@ -396,13 +408,24 @@ class BuildService(BaseService):
             f.write(executor.code)
 
         for payload in self._get_build_payloads(executor):
-            payload_name = payload
-            if self.is_uuid4(payload):
-                payload_name, _ = self.file_svc.get_payload_name_from_uuid(payload)
-            _, src = await self.file_svc.find_file_path(payload_name, location='payloads')
-            if not src or not self._is_regular_file(src):
+            src = await self._find_reference(payload)
+            if not src:
                 raise FileNotFoundError('No regular file found for reference {!r}'.format(payload))
             shutil.copy(src=src, dst=build_dir)
+
+    async def _find_reference(self, payload):
+        """Find the file of a reference
+
+        :param payload: Payload name
+        :type payload: string
+        :return: Path of the file, or None if there is no regular file with that name
+        :rtype: string
+        """
+        payload_name = payload
+        if self.is_uuid4(payload):
+            payload_name, _ = self.file_svc.get_payload_name_from_uuid(payload)
+        _, src = await self.file_svc.find_file_path(payload_name, location='payloads')
+        return src if src and self._is_regular_file(src) else None
 
     def _remove_build_directory(self, build_dir):
         """Remove the folder of a build. If that fails no other build is affected, and the next start tries again.
