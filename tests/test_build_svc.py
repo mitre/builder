@@ -11,6 +11,7 @@ import fcntl
 import functools
 import importlib.util
 import inspect
+import itertools
 import logging
 import os
 import re
@@ -929,11 +930,13 @@ class TestNamesInTheBuildCommand:
     SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
     # The last two join the letters beside them
     IN_NAMES = '._-+@\u00e9\u0416\u6d4b\u200c\u200d'
+    # What else looks for the end of a name without its dot is short, like the extensions of the environments
+    SHORT_WORD = re.compile(r'\w{1,4}')
     # A value of every kind that the file of an ability can give a field, under the name that YAML has for the kind
     KINDS = {'null': '', 'bool': 'yes', 'int': '42', 'float': '4.2', 'str': 'text', 'timestamp': '2026-12-23',
              'binary': '!!binary dGV4dA==', 'seq': '[]', 'map': '{key: value}', 'set': '!!set {key}',
              'omap': '!!omap [key: value]', 'pairs': '!!pairs [key: value]'}
-    MADE_BY_CALDERA = {'name': 'is a text', 'platform': 'is a text', 'additional_info': 'is a dictionary'}
+    MADE_BY_CALDERA = {'name': 'is a text', 'platform': 'is a text', 'additional_info': 'is a dictionary with texts'}
 
     @staticmethod
     @functools.lru_cache
@@ -958,6 +961,17 @@ class TestNamesInTheBuildCommand:
         return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + [' ' * 200, '...']
 
     @classmethod
+    @functools.lru_cache
+    def find_ends(cls):
+        """Everything in the texts of the plugin and of its environments that can be the end of a file name."""
+        texts = {str(value) for env in ENVIRONMENTS.values() for value in env.values()}
+        for path in (PLUGIN_DIR / 'app').rglob('*.py'):
+            texts |= {node.value for node in ast.walk(ast.parse(path.read_text(encoding='utf-8')))
+                      if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        ends = {end for text in texts for pattern in (r'\.\w+', r'(?:\.\w+)+') for end in re.findall(pattern, text)}
+        return ['', *sorted(ends | {'.' + text for text in texts if cls.SHORT_WORD.fullmatch(text)})]
+
+    @classmethod
     def find_values(cls):
         """A value of every kind, by itself and in a list, and the names of the references without a list."""
         values = [yaml.safe_load(text) for text in cls.KINDS.values()]
@@ -980,8 +994,8 @@ class TestNamesInTheBuildCommand:
 
     @classmethod
     def find_fields(cls, svc, fake_docker, language, system='linux', of_agent=False):
-        """The fields of an ability whose value gets into the build command, or into the command of the agent, with the
-        end that the value needs there."""
+        """The fields of an ability whose value gets into the build command, or into the command of the agent, with each
+        end that a value needs to get there."""
         ability, executor = cls.make_ability(language=language, system=system)
         cls.find_command(svc, fake_docker, ability, executor)
         # The language chooses the environment, so only the names of environments get further. The plugin writes the
@@ -989,13 +1003,37 @@ class TestNamesInTheBuildCommand:
         fields = {*vars(ability), *vars(executor), *ability.additional_info.missing, *executor.additional_info.missing}
         found = []
         for field in sorted(fields - {'language', 'command'}):
-            for end in [''] + [Path(name).suffix for name in REFERENCES]:
+            for end in cls.find_ends():
                 ability, executor = cls.make_ability(field, cls.PLAIN + end, language, system)
                 command = cls.find_command(svc, fake_docker, ability, executor)
                 if command and cls.PLAIN in (executor.command if of_agent else command):
                     found.append((field, end))
-                    break
+                    if not end:
+                        break  # every name gets there
         return found
+
+    @classmethod
+    def find_fields_of_any_kind(cls, svc, fake_docker, language):
+        """The fields that can have a value of any kind: those of an executor, and every key that the plugin asks the
+        ability for, because Caldera keeps there what it does not know in the file of an ability."""
+        ability, executor = cls.make_ability(language=language)
+        cls.find_command(svc, fake_docker, ability, executor)
+        return sorted((vars(executor).keys() - cls.MADE_BY_CALDERA.keys()) | ability.additional_info.missing)
+
+    @classmethod
+    def make_ability_with_a_value(cls, field, value, language, svc, fake_docker, is_saved):
+        """An ability and its executor with a value in one field. If they were saved after a build, they have what the
+        plugin wrote into them, with texts in their `additional_info`."""
+        ability, executor = cls.make_ability(language=language)
+        if is_saved:
+            assert cls.find_command(svc, fake_docker, ability, executor)
+            for item in (ability, executor):
+                item.additional_info = AdditionalInfo({key: str(info) for key, info in item.additional_info.items()})
+        if field in vars(executor):
+            setattr(executor, field, value)
+        else:
+            ability.additional_info[field] = value
+        return ability, executor
 
     @staticmethod
     def find_command(svc, fake_docker, ability, executor):
@@ -1057,6 +1095,8 @@ class TestNamesInTheBuildCommand:
         assert len(self.find_signs_in_names()) >= 20
         assert {tag.split(':')[-1] for tag in yaml.SafeLoader.yaml_constructors if tag} == set(self.KINDS)
         assert self.MADE_BY_CALDERA.keys() < vars(make_executor()).keys()
+        assert {Path(name).suffix for name in REFERENCES} <= set(self.find_ends())
+        assert len(self.find_ends()) >= 15
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_name(self, language, build_svc, fake_docker, server, tmp_path_factory, caplog):
@@ -1110,26 +1150,29 @@ class TestNamesInTheBuildCommand:
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_kind_of_value(self, language, build_svc, fake_docker, server, caplog):
-        for field in vars(make_executor()).keys() - self.MADE_BY_CALDERA.keys():
-            refused = []
-            for value in self.find_values():
+        for field in self.find_fields_of_any_kind(build_svc, fake_docker, language):
+            refused = {False: [], True: []}
+            for value, is_saved in itertools.product(self.find_values(), refused):
                 if field == 'language' and isinstance(value, str):
                     continue  # is another environment, or none
-                ability, executor = self.make_ability(language=language)
-                setattr(executor, field, value)
+                ability, executor = self.make_ability_with_a_value(field, value, language, build_svc, fake_docker, is_saved)
                 state = repr((ability, executor))
                 before = snapshot(server / 'plugins' / 'builder')
                 caplog.clear()
-                if self.find_command(build_svc, fake_docker, ability, executor):
-                    assert executor.command and executor.payloads[-1] == executor.build_target
-                else:
-                    refused.append(value)
-                    assert repr((ability, executor)) == state, value
-                    assert snapshot(server / 'plugins' / 'builder') == before
-                    message, = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+                command = self.find_command(build_svc, fake_docker, ability, executor)
+                errors = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+                if command:
+                    assert executor.command and executor.payloads[-1] == executor.build_target and not errors
+                    continue
+                assert repr((ability, executor)) == state, value
+                assert snapshot(server / 'plugins' / 'builder') == before
+                if errors or not is_saved:
+                    refused[is_saved].append(value)
+                    message, = errors
                     assert '123' in message and field in message and repr(value) in message
+            assert refused[True] == refused[False], 'an ability that was saved after a build needs the same values'
             # The plugin leaves every command that the ability has alone
-            assert len(refused) >= (0 if field == 'command' else 20), field
+            assert len(refused[False]) >= (20 if field in vars(make_executor()) and field != 'command' else 0), field
 
     @pytest.mark.parametrize('value', [*REFERENCES, [None], [42]], ids=repr)
     @pytest.mark.parametrize('language', ENVIRONMENTS)
