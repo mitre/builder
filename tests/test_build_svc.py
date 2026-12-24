@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import errno
 import fcntl
+import functools
 import importlib.util
 import inspect
 import logging
@@ -20,6 +21,7 @@ import string
 import subprocess
 import sys
 import types
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -894,13 +896,28 @@ class TestNamesInTheBuildCommand:
 
     PLAIN = 'plain'
     SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
-    IN_NAMES = '._-+@xY7\u00e9\u0416\u6d4b'
+    # The last two join the letters beside them
+    IN_NAMES = '._-+@\u00e9\u0416\u6d4b\u200c\u200d'
+
+    @staticmethod
+    @functools.lru_cache
+    def find_signs():
+        """The first sign of every category that Unicode has, with the category as the key."""
+        signs = {}
+        for number in range(sys.maxunicode + 1):
+            signs.setdefault(unicodedata.category(chr(number)), chr(number))
+        return signs
+
+    @classmethod
+    def find_signs_in_names(cls):
+        """What has to be accepted in a name: letters, the marks that belong to them, numbers and a few other signs."""
+        return {*cls.IN_NAMES, *(sign for category, sign in cls.find_signs().items() if category[0] in 'LMN')}
 
     @classmethod
     def find_names(cls):
         """Every sign at every place of a name, and names that are something else in a folder or in a build command."""
-        signs = sorted({*cls.SIGNS, *cls.IN_NAMES})
-        names = [name for sign in signs for name in ('a' + sign + 'b', sign + 'ab', 'ab' + sign, sign)]
+        signs = sorted({*cls.SIGNS, *cls.IN_NAMES, *cls.find_signs().values()})
+        names = [name for sign in signs for name in ('x' + sign + 'y', sign + 'xy', 'xy' + sign, sign)]
         words = {word for env in ENVIRONMENTS.values() for word in re.findall(r'#{\w+}|\$\w+', env['build_command'])}
         return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + [' ' * 200, '...']
 
@@ -931,12 +948,20 @@ class TestNamesInTheBuildCommand:
     @staticmethod
     def find_command(svc, fake_docker, ability, executor):
         """Build, with a file for each reference, and get the build command, or None if there was no build."""
-        for name in filter(None, executor.payloads):
-            with contextlib.suppress(OSError, ValueError):
-                Path('plugins', 'other', 'payloads', name).write_text('reference')
+        files = []
+        for name in executor.payloads if isinstance(executor.payloads, list) else ():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                path = Path('plugins', 'other', 'payloads', name)
+                if not path.exists():
+                    path.write_text('reference')
+                    files.append(path)
         before = len(fake_docker.created)
         fake_docker.output = write_file()
-        asyncio.run(svc.generate_ability_execution_method(ability, executor))
+        try:
+            asyncio.run(svc.generate_ability_execution_method(ability, executor))
+        finally:
+            for path in files:
+                path.unlink()
         return ''.join(container.options['command'] for container in fake_docker.created[before:]) or None
 
     @staticmethod
@@ -964,7 +989,8 @@ class TestNamesInTheBuildCommand:
                   for field in self.find_fields(build_svc, fake_docker, language)]
         assert len(fields) >= 10
         assert {'build_target', 'payloads'} <= {field for _, field, _ in fields}
-        assert len(self.find_names()) >= 150
+        assert len(self.find_names()) >= 250
+        assert len(self.find_signs_in_names()) >= 20
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_name(self, language, build_svc, fake_docker, server, tmp_path_factory, caplog):
@@ -992,7 +1018,7 @@ class TestNamesInTheBuildCommand:
                     assert called == [word.replace(self.PLAIN + end, name) for word in plain], name
                     assert [word[:1] == '-' for word in called] == [word[:1] == '-' for word in plain], 'no option'
             assert len(refused) >= 100
-            assert {'a' + sign + 'b' + end for sign in self.IN_NAMES} <= set(accepted)
+            assert {'x' + sign + 'y' + end for sign in self.find_signs_in_names()} <= set(accepted)
 
     @pytest.mark.parametrize('system', TestCommandFitsTheSystem.SYSTEMS)
     def test_every_name_in_the_command_of_the_agent(self, system, build_svc, fake_docker, tmp_path_factory):
@@ -1004,7 +1030,21 @@ class TestNamesInTheBuildCommand:
                 folder = tmp_path_factory.mktemp('agent')
                 assert TestCommandFitsTheSystem.starts_payload(system, executor.command, folder, name), executor.command
                 started.append(name)
-        assert {'a' + sign + 'b' for sign in self.IN_NAMES} <= set(started)
+        assert {'x' + sign + 'y' for sign in self.find_signs_in_names()} <= set(started)
+
+    @pytest.mark.parametrize('name', [
+        pytest.param('pru\u0308f', id='accent of its own'),
+        pytest.param('\u0939\u093f\u0928\u094d\u0926\u0940', id='Hindi'),
+        pytest.param('\u0e17\u0e35\u0e48', id='Thai'),
+        pytest.param('\u05e9\u05b8\u05dc\u05d5\u05b9\u05dd', id='Hebrew'),
+        pytest.param('\u0646\u0627\u0645\u0647\u200c\u0647\u0627', id='Persian'),
+    ])
+    def test_letters_of_more_than_one_sign_are_accepted(self, name, build, payloads):
+        executor = build(write_file(name=name + '.bin'), target=name + '.bin')
+        assert executor.command == './' + name + '.bin' and is_build_output(payloads / (name + '.bin'))
+
+    def test_name_that_begins_with_an_accent_is_refused(self, build, fake_docker):
+        assert build(write_file(), target='\u0308' + TARGET).command is None and fake_docker.created == []
 
     @pytest.mark.parametrize('name', [ERROR_LOG, ERROR_LOG.upper()])
     @pytest.mark.parametrize('language', ENVIRONMENTS)

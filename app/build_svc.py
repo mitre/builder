@@ -8,6 +8,7 @@ import shlex
 import shutil
 import json
 import logging
+import unicodedata
 
 import docker
 
@@ -262,7 +263,21 @@ class BuildService(BaseService):
         :return: Whether it is one
         :rtype: bool
         """
-        return isinstance(name, str) and bool(self.PLAIN_NAME.fullmatch(name))
+        if not isinstance(name, str):
+            return False
+        others = itertools.filterfalse(self._is_part_of_letter, name[1:])
+        return bool(self.PLAIN_NAME.fullmatch(name[:1] + ''.join(others)))
+
+    @staticmethod
+    def _is_part_of_letter(sign):
+        """Tell if a sign belongs to the letter before it. A regular expression does not count it as a letter.
+
+        :param sign: Sign to look at
+        :type sign: string
+        :return: Whether it is an accent, a vowel sign or a joiner, as many scripts have them
+        :rtype: bool
+        """
+        return unicodedata.category(sign).startswith('M') or sign in '\u200c\u200d'
 
     async def _find_reference_problem(self, executor):
         """Check that every reference of an ability has a file

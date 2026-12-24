@@ -55,8 +55,8 @@ DLL dependencies can be added by declaring a `payloads` list at the root of the 
 ### Names
 
 `build_target` and the names of DLL files and Go modules in `payloads` have to be plain file names. Such a name has only
-letters, digits and `.`, `_`, `-`, `+` or `@`, and it begins with a letter, a digit, `_` or one dot. `error.log` is the
-log of the build, so it cannot be a `build_target`.
+letters, digits and `.`, `_`, `-`, `+` or `@`, and it begins with a letter, a digit, `_` or one dot. The letters can be of
+any script, with their accents and vowel signs. `error.log` is the log of the build, so it cannot be a `build_target`.
 
 An ability with another name, or with a DLL file or Go module that is not there, is not built, and the server log shows
 the name. An operation skips such an ability and goes on. If the ability has a `command` of its own, the agent still runs
