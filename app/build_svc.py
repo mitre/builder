@@ -60,18 +60,17 @@ class BuildService(BaseService):
         :param executor: Executor to set command and payloads for
         :type executor: Executor
         """
-        problem = self._find_name_problem(executor)
+        problem = self._find_value_problem(executor)
+        is_built = not problem and self._is_built(ability, executor)
+        if not problem and not is_built:
+            problem = self._find_folder_problem() or await self._find_reference_problem(executor)
         if problem:
             self.log.error('Not building ability %s. %s', ability.ability_id, problem)
             return
         if executor.command == self._build_command_block_syntax(payload=executor.build_target, platform='windows'):
             # Earlier versions wrote this command for every system, and saving the ability kept it
             executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
-        if not self._is_built(ability, executor):
-            problem = self._find_folder_problem() or await self._find_reference_problem(executor)
-            if problem:
-                self.log.error('Not building ability %s. %s', ability.ability_id, problem)
-                return
+        if not is_built:
             self._lock_build_directory()
             await self._build_executor(ability, executor)
 
@@ -239,14 +238,19 @@ class BuildService(BaseService):
                 data = self.docker_client.images.pull(language_data['docker'])
             self.build_envs[language] = data[0] if isinstance(data, list) else data
 
-    def _find_name_problem(self, executor):
-        """Check every name that an ability puts into the build command
+    def _find_value_problem(self, executor):
+        """Check the kind of every value that a build needs, and every name that goes into the build command
 
-        :param executor: Executor to be built
+        :param executor: Executor to be built. In the file of an ability a value can be missing or of another kind.
         :type executor: Executor
-        :return: What is wrong, or None if all names are fine
+        :return: What is wrong, or None if all values are fine
         :rtype: string
         """
+        for field, value in (('language', executor.language), ('code', executor.code)):
+            if not isinstance(value, str):
+                return 'Its {} has to be a text, not {:.100}.'.format(field, repr(value))
+        if not isinstance(executor.payloads, list) or not all(isinstance(name, str) for name in executor.payloads):
+            return 'Its payloads have to be a list of texts, not {:.100}.'.format(repr(executor.payloads))
         names = [('build_target', executor.build_target)]
         names += [('payload', payload) for payload in self._get_build_payloads(executor)]
         for field, name in names:

@@ -50,7 +50,7 @@ it using either cmd or PowerShell.
 ```
 
 DLL dependencies can be added by declaring a `payloads` list at the root of the ability. The files have to be in a
-`payloads` folder.
+`payloads` folder. A single file needs a list too: `payloads: [name.dll]`.
 
 ### Names
 
@@ -58,9 +58,9 @@ DLL dependencies can be added by declaring a `payloads` list at the root of the 
 letters, digits and `.`, `_`, `-`, `+` or `@`, and it begins with a letter, a digit, `_` or one dot. The letters can be of
 any script, with their accents and vowel signs. `error.log` is the log of the build, so it cannot be a `build_target`.
 
-An ability with another name, or with a DLL file or Go module that is not there, is not built, and the server log shows
-the name. An operation skips such an ability and goes on. If the ability has a `command` of its own, the agent still runs
-that command, but without the built file.
+An ability with another name, with a DLL file or Go module that is not there, or with `payloads` that are not a list of
+names, is not built, and the server log shows why. An operation skips such an ability and goes on. If the ability has a
+`command` of its own, the agent still runs that command, but without the built file.
 
 ### Folders
 

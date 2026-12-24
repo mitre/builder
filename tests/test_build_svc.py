@@ -362,9 +362,40 @@ def build_svc(start):
     return start()
 
 
+class AdditionalInfo(dict):
+    """Notes every key that it is asked for and does not have, also if that raises nothing."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.missing = set()
+
+    def __contains__(self, key):
+        found = super().__contains__(key)
+        if not found:
+            self.missing.add(key)
+        return found
+
+    def __missing__(self, key):
+        self.missing.add(key)
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
+class CalderaObject(types.SimpleNamespace):
+    """Looks into its `additional_info` for a field that it does not have, like an ability or an executor of Caldera."""
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattribute__('additional_info')[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
 def make_executor(target=TARGET, language=LANGUAGE, references=REFERENCES, code='source code', **additional_info):
-    return types.SimpleNamespace(name='sh', platform='linux', language=language, code=code, command=None,
-                                 build_target=target, payloads=list(references), additional_info=additional_info)
+    return CalderaObject(name='sh', platform='linux', language=language, code=code, command=None, build_target=target,
+                         payloads=list(references), additional_info=AdditionalInfo(additional_info))
 
 
 def run_build(svc, fake_docker, output, exit_code=0, executor=None, **kwargs):
@@ -891,13 +922,18 @@ class TestCommandFitsTheSystem:
 class TestNamesInTheBuildCommand:
     """One rule for every value of an ability that goes into a build command, every environment and every system: each
     program of the build and the shell of the agent get it unchanged and as one word, or the plugin refuses the build.
-    A refusal changes nothing, the log names the value, and it is no error, because an operation does not go on after
-    one."""
+    A value of another kind than the build needs is refused too. A refusal changes nothing, the log names the value, and
+    it is no error, because an operation does not go on after one."""
 
     PLAIN = 'plain'
     SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
     # The last two join the letters beside them
     IN_NAMES = '._-+@\u00e9\u0416\u6d4b\u200c\u200d'
+    # A value of every kind that the file of an ability can give a field, under the name that YAML has for the kind
+    KINDS = {'null': '', 'bool': 'yes', 'int': '42', 'float': '4.2', 'str': 'text', 'timestamp': '2026-12-23',
+             'binary': '!!binary dGV4dA==', 'seq': '[]', 'map': '{key: value}', 'set': '!!set {key}',
+             'omap': '!!omap [key: value]', 'pairs': '!!pairs [key: value]'}
+    MADE_BY_CALDERA = {'name': 'is a text', 'platform': 'is a text', 'additional_info': 'is a dictionary'}
 
     @staticmethod
     @functools.lru_cache
@@ -921,26 +957,42 @@ class TestNamesInTheBuildCommand:
         words = {word for env in ENVIRONMENTS.values() for word in re.findall(r'#{\w+}|\$\w+', env['build_command'])}
         return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + [' ' * 200, '...']
 
+    @classmethod
+    def find_values(cls):
+        """A value of every kind, by itself and in a list, and the names of the references without a list."""
+        values = [yaml.safe_load(text) for text in cls.KINDS.values()]
+        return values + [[value] for value in values] + [*REFERENCES, dict.fromkeys(REFERENCES), set(REFERENCES)]
+
     @staticmethod
-    def make_ability(field=None, value=None, language=LANGUAGE):
-        """An ability and its executor with a value in one field, also if that is a list or a dictionary."""
-        ability, executor = types.SimpleNamespace(ability_id='123'), make_executor(language=language, references=())
+    def make_ability(field=None, value=None, language=LANGUAGE, system='linux'):
+        """An ability and its executor with a value in one field, also if that is a list or a dictionary. A field that
+        they do not have goes where Caldera keeps it, into their `additional_info`."""
+        ability = CalderaObject(ability_id='123', additional_info=AdditionalInfo())
+        executor = make_executor(language=language, references=())
+        executor.platform = system
         for item in (ability, executor):
             if field in vars(item):
                 kind = type(vars(item)[field])
-                setattr(item, field, [value] if kind is list else {value: value} if kind is dict else value)
+                setattr(item, field, [value] if kind is list else kind({value: value}) if issubclass(kind, dict) else value)
+            elif field:
+                item.additional_info[field] = value
         return ability, executor
 
     @classmethod
-    def find_fields(cls, svc, fake_docker, language):
-        """The fields of an ability whose value gets into the build command, with the end that the value needs there."""
+    def find_fields(cls, svc, fake_docker, language, system='linux', of_agent=False):
+        """The fields of an ability whose value gets into the build command, or into the command of the agent, with the
+        end that the value needs there."""
+        ability, executor = cls.make_ability(language=language, system=system)
+        cls.find_command(svc, fake_docker, ability, executor)
+        # The language chooses the environment, so only the names of environments get further. The plugin writes the
+        # command of the agent only if the ability has none.
+        fields = {*vars(ability), *vars(executor), *ability.additional_info.missing, *executor.additional_info.missing}
         found = []
-        for field in [*vars(cls.make_ability()[0]), *vars(cls.make_ability()[1])]:
-            if field == 'language':  # chooses the environment, so only the names of environments get further
-                continue
+        for field in sorted(fields - {'language', 'command'}):
             for end in [''] + [Path(name).suffix for name in REFERENCES]:
-                command = cls.find_command(svc, fake_docker, *cls.make_ability(field, cls.PLAIN + end, language))
-                if command and cls.PLAIN in command:
+                ability, executor = cls.make_ability(field, cls.PLAIN + end, language, system)
+                command = cls.find_command(svc, fake_docker, ability, executor)
+                if command and cls.PLAIN in (executor.command if of_agent else command):
                     found.append((field, end))
                     break
         return found
@@ -984,6 +1036,18 @@ class TestNamesInTheBuildCommand:
             return notes.read_text(encoding='utf-8').split('\0')
         return run
 
+    @staticmethod
+    def run_like_agent(system, executor, folder):
+        """Run the command of an executor in a folder with its payload, and get the words that the payload is called
+        with. There is no Windows here: a command for it is one word, as it has no sign that Windows reads as more."""
+        if system == 'windows':
+            return [executor.command]
+        payload = folder / executor.build_target
+        payload.write_text('#!/bin/sh\nprintf "%s\\\\0" "$0" "$@"\n')
+        payload.chmod(0o700)
+        return subprocess.run(['sh', '-c', executor.command], cwd=folder, env=dict(PATH='/usr/bin:/bin'), timeout=30,
+                              stdin=subprocess.DEVNULL, capture_output=True).stdout.decode().split('\0')
+
     def test_subjects_are_found(self, build_svc, fake_docker):
         fields = [(language, *field) for language in ENVIRONMENTS
                   for field in self.find_fields(build_svc, fake_docker, language)]
@@ -991,6 +1055,8 @@ class TestNamesInTheBuildCommand:
         assert {'build_target', 'payloads'} <= {field for _, field, _ in fields}
         assert len(self.find_names()) >= 250
         assert len(self.find_signs_in_names()) >= 20
+        assert {tag.split(':')[-1] for tag in yaml.SafeLoader.yaml_constructors if tag} == set(self.KINDS)
+        assert self.MADE_BY_CALDERA.keys() < vars(make_executor()).keys()
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_name(self, language, build_svc, fake_docker, server, tmp_path_factory, caplog):
@@ -1000,7 +1066,7 @@ class TestNamesInTheBuildCommand:
             plain = run(command)
             assert self.PLAIN in ''.join(plain), 'the programs were not called'
             refused, accepted = [], []
-            for name in [None, 42] * (not end) + [name + end for name in self.find_names()]:
+            for name in [name + end for name in self.find_names()]:
                 ability, executor = self.make_ability(field, name, language)
                 state = repr((ability, executor))
                 before = snapshot(server / 'plugins' / 'builder')
@@ -1022,15 +1088,57 @@ class TestNamesInTheBuildCommand:
 
     @pytest.mark.parametrize('system', TestCommandFitsTheSystem.SYSTEMS)
     def test_every_name_in_the_command_of_the_agent(self, system, build_svc, fake_docker, tmp_path_factory):
-        started = []
-        for name in self.find_names():
-            ability, executor = self.make_ability('build_target', name)
-            executor.platform = system
-            if self.find_command(build_svc, fake_docker, ability, executor):
-                folder = tmp_path_factory.mktemp('agent')
-                assert TestCommandFitsTheSystem.starts_payload(system, executor.command, folder, name), executor.command
-                started.append(name)
-        assert {'x' + sign + 'y' for sign in self.find_signs_in_names()} <= set(started)
+        subjects = {}
+        for language in ENVIRONMENTS:
+            for field, end in self.find_fields(build_svc, fake_docker, language, system, of_agent=True):
+                ability, executor = self.make_ability(field, self.PLAIN + end, language, system)
+                self.find_command(build_svc, fake_docker, ability, executor)
+                subjects[field, end, executor.command] = language, executor
+        assert 'build_target' in {field for field, _, _ in subjects}
+        for (field, end, _), (language, executor) in subjects.items():
+            plain = self.run_like_agent(system, executor, tmp_path_factory.mktemp('agent'))
+            assert self.PLAIN in ''.join(plain), 'the payload was not started'
+            started = []
+            for name in [name + end for name in self.find_names()]:
+                ability, executor = self.make_ability(field, name, language, system)
+                if self.find_command(build_svc, fake_docker, ability, executor):
+                    called = self.run_like_agent(system, executor, tmp_path_factory.mktemp('agent'))
+                    assert called == [word.replace(self.PLAIN + end, name) for word in plain], executor.command
+                    assert system != 'windows' or not set(name) & WINDOWS_SIGNS, executor.command
+                    started.append(name)
+            assert {'x' + sign + 'y' + end for sign in self.find_signs_in_names()} <= set(started)
+
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_kind_of_value(self, language, build_svc, fake_docker, server, caplog):
+        for field in vars(make_executor()).keys() - self.MADE_BY_CALDERA.keys():
+            refused = []
+            for value in self.find_values():
+                if field == 'language' and isinstance(value, str):
+                    continue  # is another environment, or none
+                ability, executor = self.make_ability(language=language)
+                setattr(executor, field, value)
+                state = repr((ability, executor))
+                before = snapshot(server / 'plugins' / 'builder')
+                caplog.clear()
+                if self.find_command(build_svc, fake_docker, ability, executor):
+                    assert executor.command and executor.payloads[-1] == executor.build_target
+                else:
+                    refused.append(value)
+                    assert repr((ability, executor)) == state, value
+                    assert snapshot(server / 'plugins' / 'builder') == before
+                    message, = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+                    assert '123' in message and field in message and repr(value) in message
+            # The plugin leaves every command that the ability has alone
+            assert len(refused) >= (0 if field == 'command' else 20), field
+
+    @pytest.mark.parametrize('value', [*REFERENCES, [None], [42]], ids=repr)
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_payloads_that_are_not_a_list_of_names_are_refused(self, language, value, build, fake_docker, caplog):
+        executor = make_executor(language=language)
+        executor.payloads = value
+        build(write_file(), executor=executor)
+        assert (executor.command, executor.payloads, fake_docker.created) == (None, value, [])
+        assert 'Its payloads have to be a list of texts, not {!r}.'.format(value) in caplog.text
 
     @pytest.mark.parametrize('name', [
         pytest.param('pru\u0308f', id='accent of its own'),
@@ -1059,11 +1167,13 @@ class TestNamesInTheBuildCommand:
         assert len(references) >= 3
         builds = len(fake_docker.created)
         for language, name in references:
-            caplog.clear()
-            ability, executor = self.make_ability('payloads', name, language)
-            asyncio.run(build_svc.generate_ability_execution_method(ability, executor))
-            assert (executor.command, executor.payloads) == (None, [name])
-            assert '{!r} is not a regular file'.format(name) in caplog.text
+            for command in (None, '.\\' + TARGET, './' + TARGET):
+                caplog.clear()
+                ability, executor = self.make_ability('payloads', name, language)
+                executor.command = command
+                asyncio.run(build_svc.generate_ability_execution_method(ability, executor))
+                assert (executor.command, executor.payloads) == (command, [name])
+                assert '{!r} is not a regular file'.format(name) in caplog.text
         assert len(fake_docker.created) == builds
 
     @pytest.mark.parametrize('command', [None, './my payload --option'])
