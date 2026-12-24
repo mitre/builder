@@ -52,6 +52,15 @@ it using either cmd or PowerShell.
 DLL dependencies can be added by declaring a `payloads` list at the root of the ability. The files have to be in a
 `payloads` folder.
 
+### Names
+
+`build_target` and the names of DLL files and Go modules in `payloads` have to be plain file names. Such a name has only
+letters, digits and `.`, `_`, `-`, `+` or `@`, and it begins with a letter, a digit, `_` or one dot. `error.log` is the
+log of the build, so it cannot be a `build_target`.
+
+An ability with another name is not built, and the server log shows the name. An operation skips such an ability and goes
+on. If the ability has a `command` of its own, the agent still runs that command, but without the built file.
+
 ### Folders
 
 The user who runs Caldera needs write access to `plugins/builder/build` and `plugins/builder/payloads`. If they belong to

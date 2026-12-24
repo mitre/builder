@@ -3,6 +3,7 @@ import errno
 import fcntl
 import itertools
 import os
+import re
 import shlex
 import shutil
 import json
@@ -17,6 +18,9 @@ class BuildService(BaseService):
 
     # Every container carries this label. Its value is the build folder, so each installation finds only its own.
     CONTAINER_LABEL = 'caldera.builder.build_directory'
+    # A name goes into the build command and into the command of the agent. Every shell reads such a name as one word,
+    # and no program takes it for an option.
+    PLAIN_NAME = re.compile(r'\.?\w[\w.+@-]*')
 
     def __init__(self, services):
         self.log = self.add_service('build_svc', self)
@@ -47,11 +51,18 @@ class BuildService(BaseService):
     async def generate_ability_execution_method(self, ability, executor):
         """Set command and payloads for an Ability
 
+        If the plugin refuses to build it, the log says why, and the ability stays as it is. That is no error for
+        Caldera, because an operation does not go on after one. It skips an ability that has no command.
+
         :param ability: Ability to set command and payloads for
         :type ability: Ability
         :param executor: Executor to set command and payloads for
         :type executor: Executor
         """
+        problem = self._find_name_problem(executor)
+        if problem:
+            self.log.error('Not building ability %s. %s', ability.ability_id, problem)
+            return
         if executor.command == self._build_command_block_syntax(payload=executor.build_target, platform='windows'):
             # Earlier versions wrote this command for every system, and saving the ability kept it
             executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
@@ -227,6 +238,32 @@ class BuildService(BaseService):
                 data = self.docker_client.images.pull(language_data['docker'])
             self.build_envs[language] = data[0] if isinstance(data, list) else data
 
+    def _find_name_problem(self, executor):
+        """Check every name that an ability puts into the build command
+
+        :param executor: Executor to be built
+        :type executor: Executor
+        :return: What is wrong, or None if all names are fine
+        :rtype: string
+        """
+        names = [('build_target', executor.build_target)]
+        names += [('payload', payload) for payload in self._get_build_payloads(executor)]
+        for field, name in names:
+            if not self._is_plain_name(name):
+                return 'Its {} {:.100} is not a plain file name. Such a name has only letters, digits and . _ - + @, ' \
+                       'and it begins with a letter, a digit, _ or one dot.'.format(field, repr(name))
+            if name.lower() == self.error_file:
+                return 'Its {} {!r} is the name of the log of the build.'.format(field, name)
+
+    def _is_plain_name(self, name):
+        """Tell if a value is a plain file name
+
+        :param name: Value to look at. In the file of an ability it can be missing, or a number.
+        :return: Whether it is one
+        :rtype: bool
+        """
+        return isinstance(name, str) and bool(self.PLAIN_NAME.fullmatch(name))
+
     def _find_folder_problem(self):
         """Check that the server can work in the build and payloads folders
 
@@ -318,7 +355,7 @@ class BuildService(BaseService):
         :param is_complete: Whether the build ended without an error
         :type is_complete: bool
         """
-        if os.path.basename(payload) != payload or payload in ('', '.', '..'):
+        if not self._is_plain_name(payload):
             self.log.warning('Build target %r is not a plain file name, not staging it', payload)
             return
         src = os.path.join(build_dir, payload)

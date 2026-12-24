@@ -13,8 +13,10 @@ import inspect
 import logging
 import os
 import re
+import shlex
 import shutil
 import stat
+import string
 import subprocess
 import sys
 import types
@@ -48,6 +50,8 @@ HARMLESS_OPTIONS = {
     'labels': 'tell the next start which containers to remove',
     'detach': 'the server waits for the container itself',
 }
+# What cmd.exe or PowerShell reads as more than a letter of a name, or what no file name can have on Windows
+WINDOWS_SIGNS = set('"$%&\'()*,/:;<=>?[\\]^`{|}') | set(string.whitespace)
 NOT_FOR_ROOT = pytest.mark.skipif(os.getuid() == 0, reason='no folder is locked for root')
 
 with open(PLUGIN_DIR / 'conf' / 'environments.yml', encoding='utf-8') as fh:
@@ -566,11 +570,14 @@ class TestStagePayload:
         assert list(payloads.iterdir()) == []
 
     @pytest.mark.parametrize('target', NOT_FILE_NAMES)
-    def test_target_that_is_not_a_file_name_is_refused(self, target, build, payloads, server, caplog):
+    def test_target_that_is_not_a_file_name_is_refused(self, target, build, build_svc, payloads, server, caplog):
+        target = target.format(server=server)
         build(write_file())
-        build(write_file('second'), target=target.format(server=server))
-        assert is_build_output(payloads / TARGET), 'the payload of the build before is still there'
+        build(write_file('second'), target=target)
+        assert caplog.text.count('Not building') == 1
+        build_svc._stage_payload(str(payloads.with_name('build')), target)
         assert caplog.text.count('not staging') == 1
+        assert is_build_output(payloads / TARGET), 'the payload of the build before is still there'
 
 
 class TestBuildFolder:
@@ -832,12 +839,12 @@ class TestCommandFitsTheSystem:
     PROGRAM = '#!/bin/sh\necho started\n'
 
     @classmethod
-    def starts_payload(cls, system, command, folder):
+    def starts_payload(cls, system, command, folder, name=TARGET):
         """Tell if a command starts the payload in a folder. For every system but Windows a real shell runs it."""
         if system == 'windows':
-            return command == '.\\' + TARGET
-        (folder / TARGET).write_text(cls.PROGRAM)
-        (folder / TARGET).chmod(0o700)
+            return command == '.\\' + name and not set(name) & WINDOWS_SIGNS
+        (folder / name).write_text(cls.PROGRAM)
+        (folder / name).chmod(0o700)
         done = subprocess.run(['sh', '-c', command], cwd=folder, env=dict(PATH='/usr/bin:/bin'), capture_output=True,
                               text=True, timeout=30)
         return (done.returncode, done.stdout) == (0, 'started\n')
@@ -877,6 +884,182 @@ class TestCommandFitsTheSystem:
         executor = self.make_executor_for(system, '.\\' + TARGET, built='True')
         build(write_file(self.PROGRAM), executor=executor)
         assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
+
+
+class TestNamesInTheBuildCommand:
+    """One rule for every value of an ability that goes into a build command, for every environment and every system: each
+    program of the build and the shell of the agent get it unchanged and as one word, or the plugin refuses the build. A
+    refusal changes nothing, the log names the value, and it is no error, because an operation does not go on after one."""
+
+    PLAIN = 'plain'
+    SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
+    LETTERS = 'xY7\u00e9\u0416\u6d4b'
+
+    @classmethod
+    def find_names(cls):
+        """Every sign at every place of a name, and names that are something else in a folder or in a build command."""
+        names = [name for sign in cls.SIGNS + cls.LETTERS for name in ('a' + sign + 'b', sign + 'ab', 'ab' + sign, sign)]
+        words = {word for env in ENVIRONMENTS.values() for word in re.findall(r'#{\w+}|\$\w+', env['build_command'])}
+        return names + sorted(words) + [name for name in NOT_FILE_NAMES if 'server' not in name] + ['', ' ' * 200, '...']
+
+    @staticmethod
+    def make_ability(field=None, value=None, language=LANGUAGE):
+        """An ability and its executor with a value in one field, also if that is a list or a dictionary."""
+        ability, executor = types.SimpleNamespace(ability_id='123'), make_executor(language=language, references=())
+        for item in (ability, executor):
+            if field in vars(item):
+                kind = type(vars(item)[field])
+                setattr(item, field, [value] if kind is list else {value: value} if kind is dict else value)
+        return ability, executor
+
+    @classmethod
+    def find_fields(cls, svc, fake_docker, language):
+        """The fields of an ability whose value gets into the build command, with the end that the value needs there."""
+        found = []
+        for field in [*vars(cls.make_ability()[0]), *vars(cls.make_ability()[1])]:
+            if field == 'language':  # chooses the environment, so only the names of environments get further
+                continue
+            for end in [''] + [Path(name).suffix for name in REFERENCES]:
+                command = cls.find_command(svc, fake_docker, *cls.make_ability(field, cls.PLAIN + end, language))
+                if command and cls.PLAIN in command:
+                    found.append((field, end))
+                    break
+        return found
+
+    @staticmethod
+    def find_command(svc, fake_docker, ability, executor):
+        """Build, with a file for each reference, and get the build command, or None if there was no build."""
+        for name in filter(None, executor.payloads):
+            with contextlib.suppress(OSError, ValueError):
+                Path('plugins', 'other', 'payloads', name).write_text('reference')
+        before = len(fake_docker.created)
+        fake_docker.output = write_file()
+        asyncio.run(svc.generate_ability_execution_method(ability, executor))
+        return ''.join(container.options['command'] for container in fake_docker.created[before:]) or None
+
+    @staticmethod
+    def make_container(command, folder):
+        """Get a function that runs a build command like Docker does, and tells how it called each program. A program for
+        every word of the given command notes that."""
+        note = folder / 'note'
+        note.write_text('#!/bin/sh\nprintf "%s\\\\0" "${0##*/}" "$@" >> "$NOTES"\n')
+        note.chmod(0o700)
+        for word in set(re.findall(r'\w+', command)):
+            (folder / word).symlink_to(note)
+        notes = folder / 'notes'
+        variables = dict.fromkeys(re.findall(r'\$(\w+)', command), 'note')
+        variables.update(PATH=str(folder), NOTES=str(notes))
+
+        def run(command):
+            notes.write_text('')
+            subprocess.run(shlex.split(command), cwd=folder, env=variables, timeout=60, stdin=subprocess.DEVNULL,
+                           capture_output=True)
+            return notes.read_text(encoding='utf-8').split('\0')
+        return run
+
+    def test_subjects_are_found(self, build_svc, fake_docker):
+        fields = [(language, *field) for language in ENVIRONMENTS
+                  for field in self.find_fields(build_svc, fake_docker, language)]
+        assert len(fields) >= 10
+        assert {'build_target', 'payloads'} <= {field for _, field, _ in fields}
+        assert len(self.find_names()) >= 150
+
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_name(self, language, build_svc, fake_docker, server, tmp_path_factory, caplog):
+        for field, end in self.find_fields(build_svc, fake_docker, language):
+            command = self.find_command(build_svc, fake_docker, *self.make_ability(field, self.PLAIN + end, language))
+            run = self.make_container(command, tmp_path_factory.mktemp('container'))
+            plain = run(command)
+            assert self.PLAIN in ''.join(plain), 'the programs were not called'
+            refused, accepted = [], []
+            for name in [None, 42] * (not end) + [name + end for name in self.find_names()]:
+                ability, executor = self.make_ability(field, name, language)
+                state = repr((ability, executor))
+                before = snapshot(server / 'plugins' / 'builder')
+                caplog.clear()
+                command = self.find_command(build_svc, fake_docker, ability, executor)
+                if command is None:
+                    refused.append(name)
+                    assert repr((ability, executor)) == state, name
+                    assert snapshot(server / 'plugins' / 'builder') == before
+                    message, = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+                    assert '123' in message and repr(name)[:50] in message
+                else:
+                    accepted.append(name)
+                    assert run(command) == [word.replace(self.PLAIN + end, name) for word in plain], name
+            assert len(refused) >= 100 and len(accepted) >= 15
+
+    @pytest.mark.parametrize('system', TestCommandFitsTheSystem.SYSTEMS)
+    def test_every_name_in_the_command_of_the_agent(self, system, build_svc, fake_docker, tmp_path_factory):
+        started = []
+        for name in self.find_names():
+            ability, executor = self.make_ability('build_target', name)
+            executor.platform = system
+            if self.find_command(build_svc, fake_docker, ability, executor):
+                assert TestCommandFitsTheSystem.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent'),
+                                                               name), executor.command
+                started.append(name)
+        assert len(started) >= 15
+
+    @pytest.mark.parametrize('name', [ERROR_LOG, ERROR_LOG.upper()])
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_name_of_the_error_log_is_refused(self, language, name, build, fake_docker, caplog):
+        executor = build(write_file(name=name), target=name, language=language)
+        assert fake_docker.created == [] and executor.command is None
+        assert 'is the name of the log' in caplog.text
+
+    @pytest.mark.parametrize('command', [None, './my payload --option'])
+    def test_refused_ability_works_after_a_correction(self, command, build, payloads):
+        executor = make_executor(target='my payload')
+        executor.command = command
+        build(write_file(), executor=executor)
+        assert (executor.command, executor.payloads) == (command, list(REFERENCES))
+        executor.build_target = TARGET
+        build(write_file(), executor=executor)
+        assert is_build_output(payloads / TARGET) and TARGET in executor.payloads
+
+
+class TestNamesOnThisComputer:
+    """The names that the examples and abilities in the plugins on this computer give their builds are accepted."""
+
+    @staticmethod
+    def find_builds(folder):
+        """Everything with a build target in the abilities and the documents of a plugin, with its references."""
+        def find_all(data, key):
+            if isinstance(data, dict):
+                yield from [data] if data.get(key) else []
+            for value in data.values() if isinstance(data, dict) else data if isinstance(data, list) else ():
+                yield from find_all(value, key)
+
+        for root, folders, files in os.walk(folder):
+            folders[:] = [name for name in folders if name not in ('.git', 'node_modules', 'tests')]
+            for path in [Path(root, name) for name in files if name.endswith(('.md', '.yml'))]:
+                text = path.read_text(encoding='utf-8', errors='replace')
+                if 'build_target' in text and '#{build_target}' not in text:
+                    texts = re.findall(r'```ya?ml\n(.*?)```', text, re.DOTALL) if path.suffix == '.md' else [text]
+                    for data in [list(yaml.safe_load_all(text)) for text in texts if 'build_target' in text]:
+                        payloads = [name for entry in find_all(data, 'payloads') for name in entry['payloads']]
+                        for entry in find_all(data, 'build_target'):
+                            yield path, entry['build_target'], entry['language'], payloads
+
+    @staticmethod
+    def check(builds, build, fake_docker):
+        for path, target, language, payloads in builds:
+            for name in payloads:
+                Path('plugins', 'other', 'payloads', name).write_text('reference')
+            before = len(fake_docker.created)
+            executor = build(write_file(name=target), target=target, language=language, references=payloads)
+            assert len(fake_docker.created) == before + 1 and target in executor.payloads, path
+        assert builds
+
+    def test_examples_of_this_plugin(self, build, fake_docker):
+        self.check(list(self.find_builds(PLUGIN_DIR)), build, fake_docker)
+
+    def test_abilities_of_the_other_plugins(self, build, fake_docker):
+        others = [path.parent for path in PLUGIN_DIR.parent.glob('*/hook.py') if path.parent != PLUGIN_DIR]
+        if not {'stockpile', 'fieldmanual'} <= {path.name for path in others}:
+            pytest.skip('the other plugins are not beside this one')
+        self.check([found for path in others for found in self.find_builds(path)], build, fake_docker)
 
 
 class TestBuildStaysInItsFolders:
