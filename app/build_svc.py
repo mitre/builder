@@ -82,8 +82,10 @@ class BuildService(BaseService):
             self._lock_build_directory()
             await self._build_executor(ability, executor)
 
-            for module in self._get_go_modules(executor):
-                executor.payloads.remove(module)
+            # The agent does not need the modules. An entry for two shells gives its executors the same list, and each of
+            # them is built, so this executor gets a list of its own.
+            modules = self._get_go_modules(executor)
+            executor.payloads = [payload for payload in executor.payloads if payload not in modules]
 
             if not executor.command:
                 executor.command = self._build_command_block_syntax(payload=executor.build_target,

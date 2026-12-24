@@ -1219,6 +1219,37 @@ class TestNamesInTheBuildCommand:
         asyncio.run(languages[LANGUAGE](ability, executor))
         assert is_build_output(payloads / TARGET) and executor.command == './' + TARGET
 
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_executor_of_an_entry(self, language, build_svc, fake_docker):
+        """Caldera makes several executors out of an entry such as `psh,cmd`, and they have the same lists. Each is
+        built like the only executor of an entry, and the others stay as they are."""
+        every_end = [self.PLAIN + end for end in self.find_ends()]
+        ability, first = self.make_ability(language=language)
+        executors = [first, *(self.make_ability(language=language)[1] for _ in range(2))]
+        first.payloads.extend(every_end)
+        for name, executor in zip(('psh', 'cmd', 'pwsh'), executors):
+            executor.name = name
+            for field in [field for field, value in vars(first).items() if isinstance(value, list)]:
+                setattr(executor, field, getattr(first, field))
+        for executor in executors:
+            _, alone = self.make_ability(language=language)
+            alone.name, alone.payloads = executor.name, list(every_end)
+            command = self.find_command(build_svc, fake_docker, ability, alone)
+            others = [other for other in executors if other is not executor]
+            before = repr(others)
+            assert self.find_command(build_svc, fake_docker, ability, executor) == command is not None
+            assert (repr(executor), repr(others)) == (repr(alone), before)
+
+    def test_every_shell_of_an_entry_is_built_with_its_module(self, build, fake_docker):
+        module = REFERENCES[-1]
+        payloads = [module]
+        for name in ('psh', 'cmd'):
+            executor = make_executor()
+            executor.name, executor.payloads = name, payloads
+            build(write_file(), executor=executor)
+            assert executor.payloads == [TARGET]
+        assert ['tar -xf ' + module in container.options['command'] for container in fake_docker.created] == [True, True]
+
     @pytest.mark.parametrize('value', [*REFERENCES, [None], [42]], ids=repr)
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_payloads_that_are_not_a_list_of_names_are_refused(self, language, value, build, fake_docker, caplog):
