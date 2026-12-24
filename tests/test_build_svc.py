@@ -396,6 +396,14 @@ class CalderaObject(types.SimpleNamespace):
             raise AttributeError(name)
 
 
+class CalderaAbility(CalderaObject):
+    """Hands its executors out one after the other, like an ability of Caldera: they are no list."""
+
+    @property
+    def executors(self):
+        yield from self.executor_list
+
+
 def make_executor(target=TARGET, language=LANGUAGE, references=REFERENCES, code='source code', **additional_info):
     return CalderaObject(name='sh', platform='linux', language=language, code=code, command=None, build_target=target,
                          payloads=list(references), additional_info=AdditionalInfo(additional_info))
@@ -932,8 +940,6 @@ class TestNamesInTheBuildCommand:
     SIGNS = string.punctuation + string.whitespace + '\0\x1b\u00a0\u3000\u200b\u202e'
     # The last two join the letters beside them
     IN_NAMES = '._-+@\u00e9\u0416\u6d4b\u200c\u200d'
-    # What else looks for the end of a name without its dot is short, like the extensions of the environments
-    SHORT_WORD = re.compile(r'\w{1,4}')
     # A value of every kind that the file of an ability can give a field, under the name that YAML has for the kind
     KINDS = {'null': '', 'bool': 'yes', 'int': '42', 'float': '4.2', 'str': 'text', 'timestamp': '2026-12-23',
              'binary': '!!binary dGV4dA==', 'seq': '[]', 'map': '{key: value}', 'set': '!!set {key}',
@@ -965,31 +971,47 @@ class TestNamesInTheBuildCommand:
     @classmethod
     @functools.lru_cache
     def find_ends(cls):
-        """Everything in the texts of the plugin and of its environments that can be the end of a file name."""
-        texts = {str(value) for env in ENVIRONMENTS.values() for value in env.values()}
+        """Everything in the texts of the plugin and in its settings that can be the end of a file name: what begins with
+        a dot, and each word of a text without blanks, because a program can look for an end without its dot."""
+        texts = set(cls.find_texts(ENVIRONMENTS))
         for path in (PLUGIN_DIR / 'app').rglob('*.py'):
             texts |= {node.value for node in ast.walk(ast.parse(path.read_text(encoding='utf-8')))
                       if isinstance(node, ast.Constant) and isinstance(node.value, str)}
         ends = {end for text in texts for pattern in (r'\.\w+', r'(?:\.\w+)+') for end in re.findall(pattern, text)}
-        return ['', *sorted(ends | {'.' + text for text in texts if cls.SHORT_WORD.fullmatch(text)})]
+        words = {word for text in texts if not re.search(r'\s', text) for word in re.findall(r'\w+', text)}
+        return ['', *sorted(ends | {'.' + word for word in words})]
+
+    @classmethod
+    def find_texts(cls, data):
+        """Every text in settings, however deep it lies in their lists and dictionaries."""
+        if isinstance(data, (dict, list, tuple, set)):
+            for item in data.items() if isinstance(data, dict) else data:
+                yield from cls.find_texts(item)
+        else:
+            yield str(data)
 
     @classmethod
     def find_values(cls):
-        """A value of every kind, by itself and in a list, and the names of the references without a list."""
+        """A value of every kind, by itself and between two texts in a list, and the names of the references without a
+        list."""
         values = [yaml.safe_load(text) for text in cls.KINDS.values()]
-        return values + [[value] for value in values] + [*REFERENCES, dict.fromkeys(REFERENCES), set(REFERENCES)]
+        in_lists = [['text', value, 'text'] for value in values]
+        return values + in_lists + [*REFERENCES, dict.fromkeys(REFERENCES), set(REFERENCES)]
 
     @staticmethod
     def make_ability(field=None, value=None, language=LANGUAGE, system='linux'):
-        """An ability and its executor with a value in one field, also if that is a list or a dictionary. A field that
-        they do not have goes where Caldera keeps it, into their `additional_info`."""
-        ability = CalderaObject(ability_id='123', additional_info=AdditionalInfo())
+        """An ability and its executor with a value in one field, also if that is a dictionary, or a list: there it stands
+        between good references. A field that they do not have goes where Caldera keeps it, into their
+        `additional_info`."""
+        ability = CalderaAbility(ability_id='123', additional_info=AdditionalInfo())
         executor = make_executor(language=language, references=())
         executor.platform = system
         for item in (ability, executor):
             if field in vars(item):
                 kind = type(vars(item)[field])
-                setattr(item, field, [value] if kind is list else kind({value: value}) if issubclass(kind, dict) else value)
+                between_references = [*REFERENCES, value, *REFERENCES]
+                setattr(item, field, between_references if kind is list else
+                        kind({value: value}) if issubclass(kind, dict) else value)
             elif field:
                 item.additional_info[field] = value
         return ability, executor
@@ -1040,12 +1062,14 @@ class TestNamesInTheBuildCommand:
 
     @staticmethod
     def start_with(abilities, svc):
-        """Let the plugin register the languages of abilities, and get what it registered."""
+        """Let the plugin register the languages of abilities, each with its executors, and get what it registered."""
         CalderaObject.HOOKS.clear()
-        for ability, executor in abilities:
-            ability.executors = [executor]
-        svc.data_svc = types.SimpleNamespace(locate=AsyncMock(return_value=[ability for ability, _ in abilities]))
+        for ability, *executors in abilities:
+            ability.executor_list = executors
+        before = repr(abilities)
+        svc.data_svc = types.SimpleNamespace(locate=AsyncMock(return_value=[ability for ability, *_ in abilities]))
         asyncio.run(svc.initialize_code_hook_functions())
+        assert repr(abilities) == before, 'the start changes no ability'
         return dict(CalderaObject.HOOKS)
 
     @staticmethod
@@ -1109,7 +1133,7 @@ class TestNamesInTheBuildCommand:
         assert {tag.split(':')[-1] for tag in yaml.SafeLoader.yaml_constructors if tag} == set(self.KINDS)
         assert self.MADE_BY_CALDERA.keys() < vars(make_executor()).keys()
         assert {Path(name).suffix for name in REFERENCES} <= set(self.find_ends())
-        assert len(self.find_ends()) >= 15
+        assert len(self.find_ends()) >= 80
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_name(self, language, build_svc, fake_docker, server, tmp_path_factory, caplog):
@@ -1188,24 +1212,29 @@ class TestNamesInTheBuildCommand:
             assert len(refused[False]) >= (20 if field in vars(make_executor()) and field != 'command' else 0), field
 
     def test_every_kind_of_value_at_the_start(self, build_svc, fake_docker, caplog):
-        """Every language is registered, whatever the ability before it has in any field."""
+        """Every language is registered, whatever the ability or the executor before it has in any field. An ability can
+        have no executor, one or several."""
         fields = {field for language in ENVIRONMENTS for field in self.find_fields_of_any_kind(build_svc, fake_docker, language)}
         for field, value, is_saved in itertools.product(sorted(fields), self.find_values(), (False, True)):
-            abilities = []
+            one_each = []
             for language in ENVIRONMENTS:
-                abilities += [self.make_ability_with_a_value(field, value, language, build_svc, fake_docker, is_saved),
-                              self.make_ability(language=language)]
-            caplog.clear()
-            languages = self.start_with(abilities, build_svc)
-            assert all(isinstance(language, str) for language in languages), value
-            assert {language: languages.get(language) for language in ENVIRONMENTS} == \
-                dict.fromkeys(ENVIRONMENTS, build_svc.generate_ability_execution_method), (field, value)
-            errors = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
-            if field == 'language' and value is not None and not isinstance(value, str):
-                assert len(errors) == len(ENVIRONMENTS)
-                assert all('123' in message and field in message and repr(value) in message for message in errors)
-            else:
-                assert errors == [], (field, value)
+                one_each += [self.make_ability_with_a_value(field, value, language, build_svc, fake_docker, is_saved),
+                             self.make_ability(language=language)]
+            _, without_language = self.make_ability(language=None)
+            (with_none, _), _, (with_all, _), *_ = one_each
+            all_in_one = [(with_none,), (with_all, without_language, *(executor for _, executor in one_each))]
+            for abilities in (one_each, all_in_one):
+                caplog.clear()
+                languages = self.start_with(abilities, build_svc)
+                assert all(isinstance(language, str) for language in languages), value
+                assert {language: languages.get(language) for language in ENVIRONMENTS} == \
+                    dict.fromkeys(ENVIRONMENTS, build_svc.generate_ability_execution_method), (field, value)
+                errors = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+                if field == 'language' and value is not None and not isinstance(value, str):
+                    assert len(errors) == len(ENVIRONMENTS)
+                    assert all('123' in message and field in message and repr(value) in message for message in errors)
+                else:
+                    assert errors == [], (field, value)
 
     @pytest.mark.parametrize('value', [['go_linux'], {'go_linux': None}, 42, [], None], ids=repr)
     def test_ability_is_built_after_one_with_another_kind_of_language(self, value, build_svc, fake_docker, payloads,
@@ -1290,8 +1319,9 @@ class TestNamesInTheBuildCommand:
                 caplog.clear()
                 ability, executor = self.make_ability('payloads', name, language)
                 executor.command = command
+                state = repr((ability, executor))
                 asyncio.run(build_svc.generate_ability_execution_method(ability, executor))
-                assert (executor.command, executor.payloads) == (command, [name])
+                assert repr((ability, executor)) == state
                 assert '{!r} is not a regular file'.format(name) in caplog.text
         assert len(fake_docker.created) == builds
 
