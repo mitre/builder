@@ -49,8 +49,8 @@ it using either cmd or PowerShell.
           }
 ```
 
-DLL dependencies can be added by declaring a `payloads` list at the root of the ability. The files have to be in a
-`payloads` folder. A single file needs a list too: `payloads: [name.dll]`.
+DLL dependencies can be added by declaring a `payloads` list beside `code`. At the root of the ability the list has no
+effect. The files have to be in a `payloads` folder. A single file needs a list too: `payloads: [name.dll]`.
 
 ### Names
 
