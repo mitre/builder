@@ -387,6 +387,8 @@ class AdditionalInfo(dict):
 class CalderaObject(types.SimpleNamespace):
     """Looks into its `additional_info` for a field that it does not have, like an ability or an executor of Caldera."""
 
+    HOOKS = {}  # Caldera has one for all executors
+
     def __getattr__(self, name):
         try:
             return super().__getattribute__('additional_info')[name]
@@ -1017,6 +1019,7 @@ class TestNamesInTheBuildCommand:
         """The fields that can have a value of any kind: those of an executor, and every key that the plugin asks the
         ability for, because Caldera keeps there what it does not know in the file of an ability."""
         ability, executor = cls.make_ability(language=language)
+        cls.start_with([(ability, executor)], svc)
         cls.find_command(svc, fake_docker, ability, executor)
         return sorted((vars(executor).keys() - cls.MADE_BY_CALDERA.keys()) | ability.additional_info.missing)
 
@@ -1034,6 +1037,16 @@ class TestNamesInTheBuildCommand:
         else:
             ability.additional_info[field] = value
         return ability, executor
+
+    @staticmethod
+    def start_with(abilities, svc):
+        """Let the plugin register the languages of abilities, and get what it registered."""
+        CalderaObject.HOOKS.clear()
+        for ability, executor in abilities:
+            ability.executors = [executor]
+        svc.data_svc = types.SimpleNamespace(locate=AsyncMock(return_value=[ability for ability, _ in abilities]))
+        asyncio.run(svc.initialize_code_hook_functions())
+        return dict(CalderaObject.HOOKS)
 
     @staticmethod
     def find_command(svc, fake_docker, ability, executor):
@@ -1173,6 +1186,38 @@ class TestNamesInTheBuildCommand:
             assert refused[True] == refused[False], 'an ability that was saved after a build needs the same values'
             # The plugin leaves every command that the ability has alone
             assert len(refused[False]) >= (20 if field in vars(make_executor()) and field != 'command' else 0), field
+
+    def test_every_kind_of_value_at_the_start(self, build_svc, fake_docker, caplog):
+        """Every language is registered, whatever the ability before it has in any field."""
+        fields = {field for language in ENVIRONMENTS for field in self.find_fields_of_any_kind(build_svc, fake_docker, language)}
+        for field, value, is_saved in itertools.product(sorted(fields), self.find_values(), (False, True)):
+            abilities = []
+            for language in ENVIRONMENTS:
+                abilities += [self.make_ability_with_a_value(field, value, language, build_svc, fake_docker, is_saved),
+                              self.make_ability(language=language)]
+            caplog.clear()
+            languages = self.start_with(abilities, build_svc)
+            assert all(isinstance(language, str) for language in languages), value
+            assert {language: languages.get(language) for language in ENVIRONMENTS} == \
+                dict.fromkeys(ENVIRONMENTS, build_svc.generate_ability_execution_method), (field, value)
+            errors = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
+            if field == 'language' and value is not None and not isinstance(value, str):
+                assert len(errors) == len(ENVIRONMENTS)
+                assert all('123' in message and field in message and repr(value) in message for message in errors)
+            else:
+                assert errors == [], (field, value)
+
+    @pytest.mark.parametrize('value', [['go_linux'], {'go_linux': None}, 42, [], None], ids=repr)
+    def test_ability_is_built_after_one_with_another_kind_of_language(self, value, build_svc, fake_docker, payloads,
+                                                                      caplog):
+        abilities = [self.make_ability(language=value), self.make_ability()]
+        languages = self.start_with(abilities, build_svc)
+        assert list(languages) == [LANGUAGE]
+        assert (value is None) == ('Its language has to be a text, not {!r}.'.format(value) not in caplog.text)
+        ability, executor = abilities[1]
+        fake_docker.output = write_file()
+        asyncio.run(languages[LANGUAGE](ability, executor))
+        assert is_build_output(payloads / TARGET) and executor.command == './' + TARGET
 
     @pytest.mark.parametrize('value', [*REFERENCES, [None], [42]], ids=repr)
     @pytest.mark.parametrize('language', ENVIRONMENTS)

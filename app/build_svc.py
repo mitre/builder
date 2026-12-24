@@ -43,10 +43,18 @@ class BuildService(BaseService):
         self.docker_client = self._create_docker_client()
 
     async def initialize_code_hook_functions(self):
-        """Start dynamic code compilation for abilities"""
+        """Start dynamic code compilation for abilities
+
+        A language of another kind than a text is left out, and the log says so. The abilities after it are built.
+        """
         for ability in await self.data_svc.locate('abilities'):
             for executor in ability.executors:
-                if executor.code and executor.language:
+                if executor.language is None:
+                    continue
+                problem = self._find_text_problem('language', executor.language)
+                if problem:
+                    self._log_refusal(ability, problem)
+                elif executor.code and executor.language:
                     executor.HOOKS[executor.language] = self.generate_ability_execution_method
 
     async def generate_ability_execution_method(self, ability, executor):
@@ -65,7 +73,7 @@ class BuildService(BaseService):
         if not problem and not is_built:
             problem = self._find_folder_problem() or await self._find_reference_problem(executor)
         if problem:
-            self.log.error('Not building ability %s. %s', ability.ability_id, problem)
+            self._log_refusal(ability, problem)
             return
         if executor.command == self._build_command_block_syntax(payload=executor.build_target, platform='windows'):
             # Earlier versions wrote this command for every system, and saving the ability kept it
@@ -238,6 +246,29 @@ class BuildService(BaseService):
                 data = self.docker_client.images.pull(language_data['docker'])
             self.build_envs[language] = data[0] if isinstance(data, list) else data
 
+    def _log_refusal(self, ability, problem):
+        """Tell why an ability is not built
+
+        :param ability: Ability that is not built
+        :type ability: Ability
+        :param problem: What is wrong with it
+        :type problem: string
+        """
+        self.log.error('Not building ability %s. %s', ability.ability_id, problem)
+
+    @staticmethod
+    def _find_text_problem(field, value):
+        """Check that a value is a text
+
+        :param field: Name of the field that has the value
+        :type field: string
+        :param value: Value to look at. In the file of an ability it can be of any kind.
+        :return: What is wrong, or None if it is a text
+        :rtype: string
+        """
+        if not isinstance(value, str):
+            return 'Its {} has to be a text, not {:.100}.'.format(field, repr(value))
+
     def _find_value_problem(self, executor):
         """Check the kind of every value that a build needs, and every name that goes into the build command
 
@@ -247,8 +278,9 @@ class BuildService(BaseService):
         :rtype: string
         """
         for field, value in (('language', executor.language), ('code', executor.code)):
-            if not isinstance(value, str):
-                return 'Its {} has to be a text, not {:.100}.'.format(field, repr(value))
+            problem = self._find_text_problem(field, value)
+            if problem:
+                return problem
         if not isinstance(executor.payloads, list) or not all(isinstance(name, str) for name in executor.payloads):
             return 'Its payloads have to be a list of texts, not {:.100}.'.format(repr(executor.payloads))
         names = [('build_target', executor.build_target)]
