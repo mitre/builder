@@ -462,14 +462,15 @@ class TestChangedAbility:
         assert command == './second.bin' and PROGRAM not in files and 'second.bin' in files[command[2:]]
 
     def test_module_is_there_for_a_later_build(self, start):
-        server = start(payloads=[MODULE])
+        server = start(payloads=MODULES)
         (_, files), = server.use()[0]
-        assert list(files) == [PROGRAM], 'the agent does not need the module'
+        assert list(files) == [PROGRAM], 'the agent does not need the modules'
         server.save()
         (PROGRAMS / PROGRAM).unlink()
         server.start()
         assert server.use() == ([('./' + PROGRAM, files)], 1)
-        assert 'tar -xf ' + MODULE in server.docker.builds[-1]['command'] and MODULE in server.docker.builds[-1]['files']
+        for name in MODULES:
+            assert 'tar -xf ' + name in server.docker.builds[-1]['command'] and name in server.docker.builds[-1]['files']
 
     def test_modules_can_be_taken_out_through_their_note(self, start):
         server = start()
@@ -551,7 +552,7 @@ class TestAbilitiesWithOneProgram:
     # A name can lead to the file of another one by its end, and on some disks with other capitals or accents
     NAMES = [(PROGRAM, PROGRAM), ('program.donut', 'program.donut.exe'), (PROGRAM, PROGRAM.upper()),
              ('pr\u00f6gram.bin', 'pro\u0308gram.bin')]
-    CHANGES = {'code': 'other code', 'no program': BROKEN_CODE, 'back': None, 'name': 'own-{}.bin', 'module': 'other content'}
+    CHANGES = {'code': 'other code', 'no program': BROKEN_CODE, 'name': 'own-{}.bin', 'module': 'other content'}
 
     @staticmethod
     def make_abilities(is_one, languages=(LANGUAGE, 'go_windows'), names=NAMES[0]):
@@ -563,13 +564,18 @@ class TestAbilitiesWithOneProgram:
         return [Ability(executors)] if is_one else [Ability(executors[:1]), Ability(executors[1:], OTHER + ABILITY_ID)]
 
     def change(self, server, kind, number):
-        value = self.CHANGES[kind] or 'code of ' + server.executors[number].platform
+        """Change one of the two and save it."""
         if kind == 'module':
-            (FILES / (MODULE, OTHER + MODULE)[number]).write_text(value)  # nobody uses the second one
+            (FILES / (MODULE, OTHER + MODULE)[number]).write_text(self.CHANGES[kind])  # nobody uses the second one
             server.save()
         else:
             field = 'build_target' if kind == 'name' else 'code'
-            server.save(lambda executor: setattr(executor, field, value.format(number)), [number])
+            server.save(lambda executor: setattr(executor, field, self.CHANGES[kind].format(number)), [number])
+
+    @staticmethod
+    def take_back(server, abilities, number):
+        first = Server.list_executors(abilities)[number]
+        server.save(lambda executor: vars(executor).update(code=first.code, build_target=first.build_target), [number])
 
     def check(self, abilities, orders, folder, use_new_one, caplog):
         """Follow each order of steps. A step is a method of the server, or a change and the number of its executor."""
@@ -584,8 +590,10 @@ class TestAbilitiesWithOneProgram:
             for step in order:
                 if isinstance(step, str):
                     getattr(server, step)()
+                elif step[0] == 'back':
+                    self.take_back(server, abilities, step[1])
                 else:
-                    self.change(server, *step)  # and save it
+                    self.change(server, *step)
                 if step == 'use':
                     is_noted = is_noted and used == self.get_values(server)
                     used, is_known = self.get_values(server), True
@@ -639,9 +647,11 @@ class TestAbilitiesWithOneProgram:
     @pytest.mark.parametrize('names', NAMES)
     @pytest.mark.parametrize('is_one', [False, True])
     def test_every_order(self, is_one, names, folder, use_new_one, caplog):
-        steps = ['use', 'save', 'start', *itertools.product(self.CHANGES, range(2))]
-        orders = find_orders(steps, 2 if names == self.NAMES[0] else 1)
-        self.check(self.make_abilities(is_one, names=names), orders, folder, use_new_one, caplog)
+        changes = [*itertools.product((*self.CHANGES, 'back'), range(2))]
+        orders = find_orders(['use', 'save', 'start', *changes], 2 if names == self.NAMES[0] else 1)
+        long_orders = [(change, *steps, ('back', number)) for change in changes for number in range(2)
+                       for steps in (['use'], ['use', 'save', 'start'])]
+        self.check(self.make_abilities(is_one, names=names), [*orders, *long_orders], folder, use_new_one, caplog)
 
     @pytest.mark.parametrize('first', ENVIRONMENTS)
     def test_every_two_environments(self, first, folder, use_new_one, caplog):
