@@ -24,13 +24,16 @@ PROGRAMS = Path('plugins', 'builder', 'payloads')
 FILES = Path('data', 'payloads')
 PROGRAM = 'program.bin'
 MODULE = 'module.tar'
-# A payload for every use: a reference of C#, a module of Go, and one that no build needs
-PAYLOADS = ('reference.dll', MODULE, 'notes.txt')
+MODULES = [MODULE, 'second.tar']
+# Two payloads for every use, references of C# and modules of Go, and one that no build needs
+PAYLOADS = ('reference.dll', 'second.dll', *MODULES, 'notes.txt')
 OTHER = 'other-'
+CODE = 'first line\n second line'
 OWN_COMMAND = './{} --option'.format(PROGRAM)
 LANGUAGE = 'go_linux'
 NO_ENVIRONMENT = 'pascal'
 SYSTEMS = ('linux', 'windows')
+ABILITY_ID = '123'
 # What Caldera 5.3.0 has in the file of an ability that was built
 NOTE_OF_AN_EARLIER_VERSION = {'built': 'True', 'build_error': 'False'}
 
@@ -43,7 +46,7 @@ class Executor:
 
     HOOKS = {}
 
-    def __init__(self, language=LANGUAGE, payloads=PAYLOADS, command=None, code='code', build_target=PROGRAM, name='sh',
+    def __init__(self, language=LANGUAGE, payloads=PAYLOADS, command=None, code=CODE, build_target=PROGRAM, name='sh',
                  platform='linux', **additional_info):
         self.name, self.platform, self.language, self.code = name, platform, language, code
         self.command, self.build_target, self.payloads = command, build_target, payloads
@@ -51,7 +54,7 @@ class Executor:
 
 
 class Ability:
-    ability_id = '123'
+    ability_id = ABILITY_ID
 
     def __init__(self, executors):
         self.kept = list(executors)
@@ -74,7 +77,7 @@ def is_go(language):
 
 def make_ability(shells=('sh',), payloads=PAYLOADS, language=LANGUAGE, **values):
     """An ability as its author writes it. The shells of one entry have the same list of payloads. Only Go has modules."""
-    payloads = [name for name in payloads if name != MODULE or is_go(language)]
+    payloads = [name for name in payloads if name not in MODULES or is_go(language)]
     return Ability(Executor(name=shell, payloads=payloads, language=language, **values) for shell in shells)
 
 
@@ -90,7 +93,7 @@ class Docker:
         (folder, volume), = volumes.items()
 
         def wait(timeout):
-            files = {path.name: path.read_text() for path in sorted(Path(folder).iterdir())}
+            files = {path.name: path.read_bytes().decode() for path in sorted(Path(folder).iterdir())}
             self.builds.append(dict(image=image, command=command, files=files, folders=[working_dir, volume['bind']]))
             Path(folder, self.target).write_text(json.dumps(self.builds[-1]) + '\n' + uuid4().hex)
             return dict(StatusCode=self.exit_code)
@@ -150,22 +153,34 @@ async def find_file_path(name, location):
 
 
 class Server:
-    """Caldera with the plugin and one ability, in the current folder."""
+    """Caldera with the plugin and its abilities, in the current folder."""
 
-    def __init__(self, ability):
+    def __init__(self, *abilities):
         SERVERS.append(self)
         self.docker = Docker()
-        self.written, self.saved = ability, ability.save()
+        self.written, self.saved = abilities, self.save_all(abilities)
         self.lock = None
         self.start()
 
+    @staticmethod
+    def save_all(abilities):
+        return [ability.save() for ability in abilities]
+
+    @staticmethod
+    def list_executors(abilities):
+        return [executor for ability in abilities for executor in ability.executors]
+
+    @property
+    def executors(self):
+        return self.list_executors(self.abilities)
+
     async def locate(self, kind):
-        return [self.ability]
+        return list(self.abilities)
 
     def start(self):
-        """Start with the file of the ability. Everything that only the memory had is gone."""
+        """Start with the files of the abilities. Everything that only the memory had is gone."""
         self.stop()
-        self.ability = self.saved.save()
+        self.abilities = self.save_all(self.saved)
         Executor.HOOKS = {}
         stubs = {name: types.ModuleType(name) for name in (
             'docker', 'app', 'app.utility', 'app.utility.base_service', 'app.utility.base_world', 'app.objects',
@@ -192,22 +207,23 @@ class Server:
 
     def save(self, change=lambda executor: None):
         """Do what the page of an ability does: get the ability, change it and send all of it back."""
-        self.ability = self.ability.save()
-        for executor in (*self.ability.executors, *self.written.executors):
+        self.abilities = self.save_all(self.abilities)
+        for executor in (*self.executors, *self.list_executors(self.written)):
             change(executor)
-        self.saved = self.ability.save()
+        self.saved = self.save_all(self.abilities)
 
     def use(self):
         """Get what every executor gives its agent, as Caldera's planner finds it out: a command and the content of the
         payloads, or None without a command. And the number of builds."""
         before, given = len(self.docker.builds), []
-        for executor in self.ability.executors:
-            self.docker.target = str(executor.build_target)
-            if executor.language and executor.language in executor.HOOKS:
-                asyncio.run(executor.HOOKS[executor.language](self.ability, executor))
-            given.append(executor.command and (executor.command, {
-                name: self.read_first_line(asyncio.run(find_file_path(name, 'payloads'))[1])
-                for name in executor.payloads}))
+        for ability in self.abilities:
+            for executor in ability.executors:
+                self.docker.target = str(executor.build_target)
+                if executor.language and executor.language in executor.HOOKS:
+                    asyncio.run(executor.HOOKS[executor.language](ability, executor))
+                given.append(executor.command and (executor.command, {
+                    name: self.read_first_line(asyncio.run(find_file_path(name, 'payloads'))[1])
+                    for name in executor.payloads}))
         return given, len(self.docker.builds) - before
 
     @staticmethod
@@ -244,7 +260,7 @@ def use_new_one(folder):
     """Get what a new ability with the same values gives on a new server with the same files and settings."""
     def _use(server):
         files = {path: path.read_text() for path in (SETTINGS, *FILES.iterdir())}
-        key = repr(([vars(executor) for executor in server.written.executors], sorted(files.items())))
+        key = repr(([vars(executor) for executor in server.list_executors(server.written)], sorted(files.items())))
         if key not in given:
             path = folder / uuid4().hex
             make_folder(path)
@@ -253,7 +269,7 @@ def use_new_one(folder):
             try:
                 for file, text in files.items():
                     file.write_text(text)
-                given[key] = Server(server.written.save()).use()[0]
+                given[key] = Server(*server.save_all(server.written)).use()[0]
             finally:
                 os.chdir(here)
                 Executor.HOOKS = hooks
@@ -269,7 +285,7 @@ def set_field(field, value):
 def set_language(language):
     def change(executor):
         executor.language = language
-        executor.payloads = [name for name in executor.payloads if name != MODULE] + [MODULE] * is_go(language)
+        executor.payloads = [name for name in executor.payloads if name not in MODULES] + MODULES * is_go(language)
 
     def change_and_start(server):
         server.save(change)
@@ -278,13 +294,13 @@ def set_language(language):
     return change_and_start
 
 
-def add_payload(name):
+def add_payload(*names):
     def change(executor):
-        kept = [payload for payload in executor.payloads if payload != name]
-        if name.endswith('.tar') and is_go(executor.language):
-            # The list of a built ability does not show its modules. A module that is added there takes their place.
+        kept = [payload for payload in executor.payloads if payload not in names]
+        if names[0].endswith('.tar') and is_go(executor.language):
+            # The list of a built ability does not show its modules. Modules that are added there take their place.
             kept = [payload for payload in kept if not payload.endswith('.tar')]
-        executor.payloads = [*kept, name]
+        executor.payloads = [*kept, *names]
     return lambda server: server.save(change)
 
 
@@ -312,15 +328,20 @@ def find_changes(language):
     every file and every setting of its environment. With each change there is one that takes it back."""
     executor = Executor(language=language)
     values = {'language': [*ENVIRONMENTS, NO_ENVIRONMENT], 'platform': SYSTEMS, 'command': [OWN_COMMAND],
-              'build_target': [OTHER + PROGRAM, 'program.dll', 'program.tar', 'no plain name', None], 'code': ['code and more', 'CODE', None]}
+              'build_target': [OTHER + PROGRAM, 'program.dll', 'program.tar', 'no plain name', None],
+              'code': [CODE + ' and more', CODE.upper(), CODE.replace(' ', '  '), CODE + '\n', None]}
     changes = {}
     for field, value in vars(executor).items():
         if field == 'payloads':
             for name in PAYLOADS:
-                is_module = name == MODULE and is_go(language)
-                changes['add ' + name] = \
-                    add_payload(OTHER + name), add_payload(name) if is_module else remove_payload(OTHER + name)
-                changes['content of ' + name] = write_file(name, 'other content'), write_file(name, 'content of ' + name)
+                if name in MODULES and is_go(language):
+                    others = [OTHER + module if module == name else module for module in MODULES]
+                    changes['add ' + name] = add_payload(*others), add_payload(*MODULES)
+                else:
+                    changes['add ' + name] = add_payload(OTHER + name), remove_payload(OTHER + name)
+                text = 'content of ' + name
+                changes['length of ' + name] = write_file(name, 'other content'), write_file(name, text)
+                changes['content of ' + name] = write_file(name, text.swapcase()), write_file(name, text)
             changes['add missing payload'] = add_payload('missing.dll'), remove_payload('missing.dll')
             changes['remove payload'] = remove_payload('notes.txt'), add_payload('notes.txt')
         elif field != 'additional_info':  # that is where the plugin keeps its notes
@@ -359,7 +380,7 @@ class TestAgentGetsWhatTheAbilitySays:
         assert len(ENVIRONMENTS) >= 7
         assert {'language', 'code', 'build_target', 'payloads', 'command', 'name', 'platform'} | {'additional_info'} == \
             set(vars(Executor()))
-        assert all(len(find_changes(language)) >= 27 for language in ENVIRONMENTS)
+        assert all(len(find_changes(language)) >= 40 for language in ENVIRONMENTS)
 
     @pytest.mark.parametrize('language, change', [
         (language, change) for language in ENVIRONMENTS for change in find_changes(language)])
@@ -370,12 +391,12 @@ class TestAgentGetsWhatTheAbilitySays:
         self.check(language, change, short_orders, folder, use_new_one, command=OWN_COMMAND)
 
     def test_every_order_of_a_change(self, folder, use_new_one):
-        self.check(LANGUAGE, 'code code and more', find_orders(self.STEPS, 3), folder, use_new_one)
+        self.check(LANGUAGE, 'code ' + CODE.upper(), find_orders(self.STEPS, 3), folder, use_new_one)
 
     @staticmethod
     def leave_out_module(given):
         """If an ability cannot be built, a module stays in the payloads of a new one, but not in those of a built one."""
-        return [one and (one[0], {name: text for name, text in one[1].items() if name != MODULE}) for one in given]
+        return [one and (one[0], {name: text for name, text in one[1].items() if name not in MODULES}) for one in given]
 
     def check(self, language, change, orders, folder, use_new_one, **values):
         there, back = find_changes(language)[change]
@@ -448,7 +469,7 @@ class TestChangedAbility:
         server = start(payloads=[MODULE])
         server.use()
         server.save(lambda executor: setattr(executor, 'code', 'other code'))
-        executor, = server.ability.executors
+        executor, = server.executors
         key, = [key for key, value in executor.additional_info.items() if value == MODULE]
         executor.additional_info[key] = MODULE + ',' + name
         if name and 'missing' not in name:
@@ -468,12 +489,12 @@ class TestChangedAbility:
     @pytest.mark.parametrize('field, value', [('code', 'other code'), ('build_target', 'second.bin')])
     def test_build_that_failed_is_tried_again_after_a_change_there_and_back(self, field, value, start):
         server = start()
-        first = getattr(next(server.ability.executors), field)
+        first = getattr(server.executors[0], field)
         for current, exit_code in ((first, 0), (value, 1), (first, 0), (value, 0)):
             server.docker.exit_code = exit_code
             set_field(field, current)(server)
             (_, files), = server.use()[0]
-            assert bool(files[next(server.ability.executors).build_target]) == (exit_code == 0)
+            assert bool(files[server.executors[0].build_target]) == (exit_code == 0)
 
     def test_program_is_not_given_while_a_build_after_a_change_ends_early(self, start):
         server = start()
@@ -482,7 +503,7 @@ class TestChangedAbility:
         server.docker.exit_code = 137
         with pytest.raises(RuntimeError):
             server.use()
-        assert [executor.command for executor in server.ability.executors] == [None]
+        assert [executor.command for executor in server.executors] == [None]
         server.docker.exit_code = 0
         (_, files), = server.use()[0]
         assert 'other code' in files[PROGRAM]
@@ -500,10 +521,10 @@ class TestChangedAbility:
 
     def test_ability_with_the_program_name_of_another_one(self, start):
         server = start()
-        for ability in (server.ability, make_ability(code='other code')) * 2:
-            server.ability = ability
+        for ability in (*server.abilities, make_ability(code='other code')) * 2:
+            server.abilities = [ability]
             (_, files), = server.use()[0]
-            assert json.loads(files[PROGRAM])['files']['code.go'] == next(ability.executors).code
+            assert json.loads(files[PROGRAM])['files']['code.go'] == server.executors[0].code
 
 
 class TestLanguageWithoutEnvironment:
@@ -515,7 +536,7 @@ class TestLanguageWithoutEnvironment:
         assert builds == 0 and [one and one[0] for one in given] == [command]
         assert all(PROGRAM not in files for _, files in filter(None, given))
         message, = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-        assert Ability.ability_id in message and repr(NO_ENVIRONMENT) in message
+        assert ABILITY_ID in message and repr(NO_ENVIRONMENT) in message
 
     def test_ability_works_after_a_correction(self, start):
         server = start(language=NO_ENVIRONMENT)
@@ -534,9 +555,9 @@ class TestAbilityOfAnEarlierVersion:
     only that something was built."""
 
     @staticmethod
-    def make_saved_one(language, platform='linux', code='code', program=PROGRAM):
+    def make_saved_one(language, platform='linux', code=CODE, program=PROGRAM):
         (PROGRAMS / program).write_text('program of an earlier version')
-        payloads = [name for name in PAYLOADS if name != MODULE]
+        payloads = [name for name in PAYLOADS if name not in MODULES]
         return make_ability(payloads=[*payloads, program], language=language, platform=platform, code=code,
                             build_target=program, command='.\\' + program, **NOTE_OF_AN_EARLIER_VERSION)
 
@@ -557,7 +578,7 @@ class TestAbilityOfAnEarlierVersion:
         (PROGRAMS / PROGRAM).unlink()
         server = Server(ability)
         (_, files), = server.use()[0]
-        assert 'code' in files[PROGRAM] and server.use()[1] == 0
+        assert json.dumps(CODE) in files[PROGRAM] and server.use()[1] == 0
 
     @pytest.mark.parametrize('order', find_orders(('use', 'save', 'start'), 2))
     @pytest.mark.parametrize('language', ENVIRONMENTS)
@@ -568,10 +589,10 @@ class TestAbilityOfAnEarlierVersion:
                 server = Server(self.make_saved_one(language))
                 TestAgentGetsWhatTheAbilitySays.follow(server, [*order[:place], 'change', *order[place:]], change, None)
                 (command, files), = server.use()[0]
-                program = next(server.ability.executors).build_target
+                program = server.executors[0].build_target
                 assert command == './' + program and 'earlier version' not in files[program]
-                assert next(server.ability.executors).code in files[program]
-                assert files.keys() - {program, 'reference.dll', 'notes.txt', MODULE, OTHER + 'notes.txt'} == set()
+                assert json.dumps(server.executors[0].code) in files[program]
+                assert files.keys() - {program, *PAYLOADS, OTHER + 'notes.txt'} == set()
 
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_file_that_is_changed_while_the_server_runs(self, language, folder):
@@ -579,8 +600,8 @@ class TestAbilityOfAnEarlierVersion:
         server = Server(self.make_saved_one(language))
         for number in range(3):
             code = 'code number {}'.format(number)
-            server.ability = server.saved.save()
-            next(server.ability.executors).code = code
+            server.abilities = server.save_all(server.saved)
+            server.executors[0].code = code
             (_, files), = server.use()[0]
             assert code in files[PROGRAM]
 
