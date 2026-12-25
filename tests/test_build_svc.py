@@ -917,13 +917,17 @@ class TestCommandFitsTheSystem:
             assert TARGET in executor.payloads
             assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
 
+    @pytest.mark.parametrize('command', ['.\\' + TARGET + ' --option', './' + TARGET + ' --option', 'echo ' + TARGET])
     @pytest.mark.parametrize('shell', SHELLS)
     @pytest.mark.parametrize('system', SYSTEMS)
     @pytest.mark.parametrize('language', ENVIRONMENTS)
-    def test_command_of_the_ability_stays(self, language, system, shell, build):
-        for command in ('.\\' + TARGET + ' --option', './' + TARGET + ' --option', 'echo ' + TARGET):
-            executor = self.make_executor_for(system, command, shell, language=language)
+    def test_command_of_the_ability_stays(self, language, system, shell, command, build, payloads):
+        # An ability that was saved after an earlier build can have lost its program since, so it is built again
+        for saved in ({'built': 'True'}, {}):
+            executor = self.make_executor_for(system, command, shell, language=language, **saved)
             assert build(write_file(), executor=executor).command == command
+            assert is_build_output(payloads / TARGET), 'there was no build'
+            (payloads / TARGET).unlink()
 
     @pytest.mark.parametrize('has_payload', [True, False])
     @pytest.mark.parametrize('shell', SHELLS)
@@ -935,7 +939,9 @@ class TestCommandFitsTheSystem:
         if has_payload:
             (payloads / TARGET).write_text(self.PROGRAM)
         executor = self.make_executor_for(system, '.\\' + TARGET, shell, language=language, built='True')
+        executor.payloads.append(TARGET)
         build(write_file(self.PROGRAM), executor=executor)
+        assert executor.payloads.count(TARGET) == 1
         assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
 
 
@@ -957,8 +963,8 @@ class TestNamesInTheBuildCommand:
     # What stands before and after a name in a list. Without anything it is a list with one name, as most of them are.
     OTHERS = ((), REFERENCES)
     SYSTEMS, SHELLS = TestCommandFitsTheSystem.SYSTEMS, TestCommandFitsTheSystem.SHELLS
-    # What stands in a build command for the references of one kind, with the name of one
-    KINDS_OF_REFERENCES = {'#{references}': REFERENCES[0], '#{modules}': REFERENCES[-1]}
+    # What stands in a build command for the references of one kind, with the names of two. A module can be compressed.
+    KINDS_OF_REFERENCES = {'#{references}': (REFERENCES[0], 'reference-2.dll'), '#{modules}': (REFERENCES[-1], 'module-2.tar.gz')}
     # An ability can bring a command of its own
     COMMANDS_AND_SHELLS = tuple(itertools.product((None, './' + TARGET + ' --option'), SHELLS))
 
@@ -1324,15 +1330,15 @@ class TestNamesInTheBuildCommand:
     @pytest.mark.parametrize('system', SYSTEMS)
     @pytest.mark.parametrize('language', ENVIRONMENTS)
     def test_every_shell_of_an_entry_is_built_with_its_references(self, language, system, build, fake_docker, payloads):
-        """An entry can have one payload or several, also some that its build does not need. The program here is made of all
-        its references. The agent gets it and every payload of the entry, but no Go module that the build has used."""
-        kinds = {kind: [name, name.replace('.', '-2.')] for kind, name in self.KINDS_OF_REFERENCES.items()}
+        """An entry can have no payload, one or several, also some that its build does not need. The program here is made of
+        all its references. The agent gets it and every payload of the entry, but no Go module that the build has used."""
+        kinds = self.KINDS_OF_REFERENCES
         used = [name for kind, names in kinds.items() if kind in ENVIRONMENTS[language]['build_command'] for name in names]
         several = [*(name for pair in zip(*kinds.values()) for name in pair), 'notes.txt']
         for name in several:
             Path('plugins', 'other', 'payloads', name).write_text('text of ' + name)
 
-        for names in [*([name] for name in several), several]:
+        for names in [[], *([name] for name in several), several]:
             references = [name for name in names if name in used]
             for_agent = [name for name in names if name not in used or name not in kinds['#{modules}']]
             output = functools.partial(self.join_files, references)
@@ -1342,6 +1348,7 @@ class TestNamesInTheBuildCommand:
                 build(output, executor=executor)
                 command = fake_docker.created[-1].options['command']
                 assert [name for name in names if name in command] == references
+                assert '#{' not in command, 'a compiler takes what is left of the settings for the name of a file'
                 assert executor.payloads == [*for_agent, TARGET]
                 assert (payloads / TARGET).read_text() == '\n'.join(['program', *('text of ' + name for name in references)])
 
