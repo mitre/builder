@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import fcntl
+import hashlib
 import itertools
 import os
 import re
@@ -22,6 +23,11 @@ class BuildService(BaseService):
     # A name goes into the build command and into the command of the agent. Every shell reads such a name as one word,
     # and no program takes it for an option.
     PLAIN_NAME = re.compile(r'\.?\w[\w.+@-]*')
+    # Caldera saves the `additional_info` of an executor with the ability, as texts. The note about a build has the name of
+    # its program and the checksums of its sources and program. Earlier versions noted only that there was a build.
+    BUILD_NOTE = 'built'
+    EARLIER_BUILD_NOTE = 'True'
+    MODULES_NOTE = 'go_modules'
 
     def __init__(self, services):
         self.log = self.add_service('build_svc', self)
@@ -35,7 +41,7 @@ class BuildService(BaseService):
         self.build_prefix = 'build-'
         self.build_time_limit = 600  # seconds
         self.build_lock = None
-        self.finished_builds = set()
+        self.known_builds = set()  # sources and program of each build, as in the notes
 
         logging.getLogger('docker').setLevel(logging.WARNING)
         self.urllib3_log_level = logging.WARNING
@@ -56,42 +62,50 @@ class BuildService(BaseService):
                     self._log_refusal(ability, problem)
                 elif executor.code and executor.language:
                     executor.HOOKS[executor.language] = self.generate_ability_execution_method
+                    if not self._find_value_problem(executor):
+                        await self._read_build_note(executor)
 
     async def generate_ability_execution_method(self, ability, executor):
-        """Set command and payloads for an Ability
+        """Set command and payloads for an Ability, and build it if it is new or has changed since its last build
 
-        If the plugin refuses to build it, the log says why, and the ability stays as it is. This raises nothing then,
-        because an operation does not go on after an error of a plugin. Caldera skips an ability without a command.
+        If the plugin does not build it, the log says why, and the ability loses only what the plugin added to it for an
+        earlier build. This raises nothing then, because an operation does not go on after an error of a plugin. Caldera
+        skips an ability without a command.
 
         :param ability: Ability to set command and payloads for
         :type ability: Ability
         :param executor: Executor to set command and payloads for
         :type executor: Executor
         """
+        self._take_out_program(executor)
+        if isinstance(executor.language, str) and not self._get_environment(executor):
+            self.log.warning('Not building ability %s. There is no build environment for its language %.100r.',
+                             ability.ability_id, executor.language)
+            return
         problem = self._find_value_problem(executor)
-        is_built = not problem and self._is_built(ability, executor)
-        if not problem and not is_built:
-            problem = self._find_folder_problem() or await self._find_reference_problem(executor)
+        if not problem:
+            await self._read_build_note(executor)
+            sources = await self._describe_sources(executor)
+            is_built = self._is_built(executor, sources)
+            if not is_built:
+                problem = self._find_folder_problem() or await self._find_reference_problem(executor)
         if problem:
             self._log_refusal(ability, problem)
             return
-        if executor.command == self._build_command_block_syntax(payload=executor.build_target, platform='windows'):
-            # Earlier versions wrote this command for every system, and saving the ability kept it
-            executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
         if not is_built:
             self._lock_build_directory()
             await self._build_executor(ability, executor)
+            self.known_builds.add(sources | {self._describe_program(executor)})
 
-            # The agent does not need the modules. An entry for two shells gives its executors the same list, and each of
-            # them is built, so this executor gets a list of its own.
-            modules = self._get_go_modules(executor)
-            executor.payloads = [payload for payload in executor.payloads if payload not in modules]
-
-            if not executor.command:
-                executor.command = self._build_command_block_syntax(payload=executor.build_target,
-                                                                    platform=executor.platform)
-            if executor.build_target not in executor.payloads:
-                executor.payloads.append(executor.build_target)
+        # The agent does not need the modules. An entry for two shells gives its executors the same list, and each of them
+        # is built, so this executor gets a list of its own.
+        modules = self._get_go_modules(executor)
+        executor.payloads = [*self._get_own_payloads(executor), executor.build_target]
+        if modules:
+            executor.additional_info[self.MODULES_NOTE] = ','.join(modules)
+        self._write_build_note(executor, sources)
+        if not executor.command or self._is_command_for(executor.build_target, executor):
+            executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
 
     async def stage_enabled_dockers(self):
         """Clear away what an earlier run left behind and start downloading docker images"""
@@ -152,24 +166,106 @@ class BuildService(BaseService):
                         os.close(folder)
         return self.build_lock is not None
 
-    def _is_built(self, ability, executor):
-        """Tell if there is nothing to build. An ability that was saved after a build can have lost its payload since.
+    def _is_built(self, executor, sources):
+        """Tell if there is nothing to build: these sources gave the program that is there now
 
-        :param ability: Ability of the executor
-        :type ability: Ability
+        If a build gave no program, this executor is not built again until something changes or the server starts again.
+
         :param executor: Executor to look at
         :type executor: Executor
+        :param sources: What `_describe_sources` tells about it
+        :type sources: frozenset
         :return: Whether the executor is built
         :rtype: bool
         """
-        return bool(executor.additional_info.get('built')) and \
-            (self._get_build_id(ability, executor) in self.finished_builds or
-             self._is_regular_file(self._get_payload_path(executor.build_target)))
+        note, program = executor.additional_info.get(self.BUILD_NOTE), self._describe_program(executor)
+        return bool(note if program else note == executor.build_target) and self._is_known(sources, program)
 
-    @staticmethod
-    def _get_build_id(ability, executor):
-        """Get what identifies a build in this run of the server"""
-        return ability.ability_id, executor.platform, executor.name, executor.build_target
+    def _is_known(self, sources, program):
+        """Tell if a build of these sources gave this program, or none if that is None"""
+        return any(sources | {program} <= build for build in self.known_builds)
+
+    async def _describe_sources(self, executor):
+        """Describe everything that a build depends on. The language counts by the settings of its environment, and the
+        build target by the name of the program. A reference without a file is left out: a finished program does not need
+        it.
+
+        :param executor: Executor with values that a build accepts
+        :type executor: Executor
+        :return: Checksum of all values, and name and checksum of each reference
+        :rtype: frozenset
+        """
+        references = self._get_build_payloads(executor)
+        values = [self._get_environment(executor), executor.code, sorted({*self._get_own_payloads(executor), *references})]
+        sources = {hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()}
+        for payload in references:
+            sources.add(self._describe_file(payload, await self._find_reference(payload)))
+        return frozenset(sources - {None})
+
+    def _describe_program(self, executor):
+        """Get name and checksum of the program of an executor, or None if there is none"""
+        return self._describe_file(executor.build_target, self._get_payload_path(executor.build_target))
+
+    def _describe_file(self, name, path):
+        """Get a name with the checksum of its file, or None if there is no regular file that the server can read"""
+        if path and self._is_regular_file(path):
+            with contextlib.suppress(OSError), open(path, 'rb') as f:
+                return '{}:{}'.format(name, hashlib.file_digest(f, 'sha256').hexdigest())
+
+    async def _read_build_note(self, executor):
+        """Learn from the note of an executor what an earlier run of the server has built
+
+        Earlier versions did not note what they had built, so that is built once more. Only a Go program stays until
+        something changes: those versions lost the names of its modules, so a new build could fail.
+
+        :param executor: Executor with values that a build accepts
+        :type executor: Executor
+        """
+        note = str(executor.additional_info.get(self.BUILD_NOTE) or '')
+        if note != self.EARLIER_BUILD_NOTE:
+            self.known_builds.add(frozenset(note.split()[1:]))
+            return
+        sources, program = await self._describe_sources(executor), self._describe_program(executor)
+        if executor.language.startswith('go_') and program and not any(program in build for build in self.known_builds):
+            self.known_builds.add(sources | {program})
+        self._write_build_note(executor, sources)
+
+    def _write_build_note(self, executor, sources):
+        """Note in an executor what was built. Without a program there is only its name, so that the next run tries again."""
+        program = self._describe_program(executor)
+        build = [*sorted(sources), program] if program and self._is_known(sources, program) else []
+        executor.additional_info[self.BUILD_NOTE] = ' '.join([executor.build_target, *build])
+
+    def _get_noted_program(self, executor):
+        """Get the name of the program that the plugin added to the payloads before, or None"""
+        note = str(executor.additional_info.get(self.BUILD_NOTE) or '')
+        if note and note != self.EARLIER_BUILD_NOTE:
+            return note.split(' ')[0]
+        # Earlier versions added it also if there was no build environment, and noted that
+        is_added = note or str(executor.additional_info.get('build_error')) == self.EARLIER_BUILD_NOTE
+        return executor.build_target if is_added else None
+
+    def _take_out_program(self, executor):
+        """Take out what the plugin added for an earlier build, so that no agent runs the program from before a change"""
+        program = self._get_noted_program(executor)
+        if program and self._is_command_for(program, executor):
+            executor.command = None
+        if program and isinstance(executor.payloads, list):
+            executor.payloads = [payload for payload in executor.payloads if payload != program]
+
+    def _is_command_for(self, program, executor):
+        """Tell if the command of an executor only starts a program, as the plugin writes it for one system or another"""
+        return executor.command in [self._build_command_block_syntax(payload=program, platform=platform)
+                                    for platform in ('windows', None)]
+
+    def _get_own_payloads(self, executor):
+        """Get the payloads that the author of an ability listed, without modules and without the program"""
+        others = [*self._get_go_modules(executor), executor.build_target]
+        return [payload for payload in executor.payloads if payload not in others]
+
+    def _get_environment(self, executor):
+        """Get the settings of the build environment for the language of an executor, or None if there is none"""
+        return self.get_config(prop='enabled', name='build').get(executor.language)
 
     async def _build_executor(self, ability, executor):
         """Dynamically compile a payload for an ability/executor
@@ -183,17 +279,9 @@ class BuildService(BaseService):
         """
         self.log.debug('Building %s/%s (%s) for ability %s', executor.platform, executor.name, executor.language,
                        ability.ability_id)
-        env = self.get_config(prop='enabled', name='build').get(executor.language)
-        if not env:
-            if not executor.additional_info.get('build_error'):
-                executor.additional_info['build_error'] = True
-                self.log.debug('Error building ability %s: environment "%s" not configured', ability.ability_id,
-                               executor.language)
-            return
-
         self._set_urllib3_logging()
         try:
-            await self._build_executor_with_docker(env, ability, executor)
+            await self._build_executor_with_docker(self._get_environment(executor), ability, executor)
         finally:
             self._unset_urllib3_logging()
 
@@ -222,9 +310,6 @@ class BuildService(BaseService):
             self._stage_payload(build_dir, executor.build_target, is_complete=not exit_code)
         finally:
             self._remove_build_directory(build_dir)
-        self.finished_builds.add(self._get_build_id(ability, executor))
-        executor.additional_info['built'] = True
-        executor.additional_info['build_error'] = False
 
     @staticmethod
     def _build_command_block_syntax(payload, platform):
@@ -737,13 +822,17 @@ class BuildService(BaseService):
         """
         return [p for p in executor.payloads if p.endswith('.dll')] if executor.language == 'csharp' else []
 
-    @staticmethod
-    def _get_go_modules(executor):
-        """Get Golang modules
+    def _get_go_modules(self, executor):
+        """Get Golang modules. After a build they are no longer in the payloads, but in a note. Modules in the payloads take
+        their place.
 
         :param executor: Executor to get modules for
         :type executor: Executor
         :return: Golang modules
         :rtype: List[str]
         """
-        return [p for p in executor.payloads if '.tar' in p] if executor.language.startswith('go_') else []
+        if not executor.language.startswith('go_'):
+            return []
+        noted = str(executor.additional_info.get(self.MODULES_NOTE) or '')
+        return [p for p in executor.payloads if '.tar' in p and p != executor.build_target] or \
+            (noted.split(',') if noted else [])

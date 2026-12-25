@@ -1,4 +1,5 @@
 from plugins.builder.app.build_svc import BuildService
+from app.objects.secondclass.c_executor import Executor
 from app.utility.base_world import BaseWorld
 from plugins.builder.app.builder_gui import BuilderGUI
 
@@ -22,4 +23,8 @@ async def enable(services):
 
 
 async def expansion(services):
-    await services.get('build_svc').initialize_code_hook_functions()
+    build_svc = services.get('build_svc')
+    # An ability can get another language while the server runs
+    for language in BaseWorld.get_config(prop='enabled', name='build'):
+        Executor.HOOKS[language] = build_svc.generate_ability_execution_method
+    await build_svc.initialize_code_hook_functions()

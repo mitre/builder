@@ -1240,10 +1240,13 @@ class TestNamesInTheBuildCommand:
                 caplog.clear()
                 command = self.find_command(build_svc, fake_docker, ability, executor)
                 errors = [record.getMessage() for record in caplog.records if record.levelname == 'ERROR']
-                if command:
-                    assert executor.command and executor.payloads[-1] == executor.build_target and not errors
+                if not errors:
+                    assert command or is_saved, 'a new one is built'
+                    assert executor.command and executor.payloads[-1] == executor.build_target
                     continue
-                assert repr((ability, executor)) == state, value
+                # What the plugin added goes, so that no agent runs the program from before the change
+                left = re.sub(r"command='[^']*'", 'command=None', state).replace(repr([TARGET]), '[]') if is_saved else state
+                assert (repr((ability, executor)), command) == (left, None), value
                 assert snapshot(server / 'plugins' / 'builder') == before
                 if errors or not is_saved:
                     refused[system, is_saved].append(value)

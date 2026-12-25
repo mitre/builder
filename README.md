@@ -63,6 +63,26 @@ with another name, with a DLL file or Go module that is not there, or with `payl
 built, and the server log shows why. An operation skips such an ability and goes on. If the ability has a `command` of its
 own, the agent still runs that command, but without the built file.
 
+### Changes
+
+The plugin builds an ability when an operation needs it for the first time, and again after a change of its `code`,
+`language`, `build_target` or `payloads`, of the content of a DLL file or Go module, or of its environment in
+`conf/environments.yml`. Agents never get the program from before a change, also if the changed ability cannot be built.
+
+After a build the `payloads` have the program in place of the Go modules, and `go_modules` in the `additional_info` keeps
+the names of the modules for the next build. To use other modules, add all of them to `payloads`.
+
+If no environment has the `language` of an ability, the server log shows a warning, and an operation skips the ability
+unless it has a `command` of its own. Caldera asks the plugin only about languages that it knew at the start of the server.
+So start the server again after you gave an ability such a language, or after you added one to `conf/environments.yml`.
+
+The plugin knows after a new start only of builds that are noted in the file of the ability. Saving the ability in the
+editor after it was used writes that note. Without it the ability is built once more after a start.
+
+Earlier versions did not note what they had built, so their abilities are built once more too, except for those in Go:
+their programs stay until you change the ability. Those versions did not keep the names of Go modules either, so add them
+to `payloads` again before you change such an ability.
+
 ### Folders
 
 The user who runs Caldera needs write access to `plugins/builder/build` and `plugins/builder/payloads`. If they belong to
