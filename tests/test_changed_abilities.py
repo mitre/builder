@@ -9,6 +9,7 @@ import itertools
 import json
 import logging
 import os
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -241,6 +242,11 @@ class Server:
         return path and Path(path).read_text().splitlines()[0]
 
 
+def start_with(saved):
+    """Start a server with one ability for each of the saved executors."""
+    return Server(*(Ability([Executor(**{**values, **values.pop('additional_info')})]) for values in saved))
+
+
 def make_folder(path, settings=ENVIRONMENTS):
     for name in (PROGRAMS, PROGRAMS.with_name('build'), SETTINGS.parent, FILES):
         (path / name).mkdir(parents=True)
@@ -320,6 +326,14 @@ def remove_payload(name):
     return lambda server: server.save(change)
 
 
+def order_payloads(step):
+    """Name all payloads in the order of `PAYLOADS`, or from the last to the first."""
+    def change(executor):
+        names = [name for name in PAYLOADS if name in executor.payloads or name in MODULES and is_go(executor.language)]
+        executor.payloads = names[::step]
+    return lambda server: server.save(change)
+
+
 def write_file(name, text):
     return lambda server: (FILES / name).write_text(text)
 
@@ -340,7 +354,7 @@ def find_changes(language):
     values = {'language': [*ENVIRONMENTS, NO_ENVIRONMENT], 'platform': SYSTEMS, 'command': [OWN_COMMAND],
               'build_target': [OTHER + PROGRAM, 'program.dll', 'program.tar', 'no plain name', None],
               'code': [CODE + ' and more', CODE.upper(), CODE.replace(' ', '  '), CODE + '\n', None]}
-    changes = {}
+    changes = {'order of payloads': (order_payloads(-1), order_payloads(1))}
     for field, value in vars(executor).items():
         if field == 'payloads':
             for name in PAYLOADS:
@@ -441,6 +455,19 @@ class TestAgentGetsWhatTheAbilitySays:
             self.follow(server, order, None, None)
             assert server.use() == (first, 0), order
             assert len(server.docker.builds) == builds, order
+
+    @pytest.mark.parametrize('hash_seed', ['1', '2', '3'])
+    def test_start_of_another_process(self, hash_seed, folder):
+        """Every start of the server is a new process, and Python orders the texts in a set differently in each."""
+        server = Server(*(make_ability(language=language, build_target=language + '.bin') for language in ENVIRONMENTS))
+        assert server.use()[1] == len(ENVIRONMENTS)
+        server.save()
+        server.stop()
+        saved = [vars(executor) for executor in server.list_executors(server.saved)]
+        start = 'import json, sys, {0}; print({0}.start_with(json.load(sys.stdin)).use()[1])'.format(Path(__file__).stem)
+        result = subprocess.run([sys.executable, '-c', start], input=json.dumps(saved), capture_output=True, text=True,
+                                env={**os.environ, 'PYTHONPATH': str(Path(__file__).parent), 'PYTHONHASHSEED': hash_seed})
+        assert (result.stdout, result.returncode) == ('0\n', 0), result.stderr
 
 
 class TestChangedAbility:

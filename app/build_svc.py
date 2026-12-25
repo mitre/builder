@@ -225,8 +225,8 @@ class BuildService(BaseService):
 
     async def _describe_sources(self, executor):
         """Describe everything that a build depends on. The language counts by the settings of its environment, and the
-        build target by the name of the program. A reference without a file is left out: a finished program does not need
-        it.
+        build target by the name of the program. The order counts only for the references, because a build uses them in it.
+        A reference without a file is left out: a finished program does not need it.
 
         :param executor: Executor with values that a build accepts
         :type executor: Executor
@@ -234,7 +234,7 @@ class BuildService(BaseService):
         :rtype: frozenset
         """
         references = self._get_build_payloads(executor)
-        values = [self._get_environment(executor), executor.code, sorted({*self._get_own_payloads(executor), *references})]
+        values = [self._get_environment(executor), executor.code, sorted({*self._get_own_payloads(executor)}), references]
         sources = {hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()}
         for payload in references:
             sources.add(self._describe_file(payload, await self._find_reference(payload)))
