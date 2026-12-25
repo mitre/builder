@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import types
@@ -274,6 +275,8 @@ def folder(tmp_path, monkeypatch):
     while SERVERS:
         SERVERS.pop().stop()
     Executor.HOOKS = {}
+    monkeypatch.undo()
+    shutil.rmtree(tmp_path)  # one test can have hundreds of servers, and pytest keeps the folders of its last runs
 
 
 @pytest.fixture
