@@ -5,14 +5,25 @@ by implants.
 
 ### Installation:
 
-Install the required docker components with the following command:
+On Ubuntu or Kali (amd64), install the required docker components with the following command in the folder of the plugin.
+It first removes the docker packages of the system, such as `docker.io`,
+and it goes on when a later step fails, so check `install_log.txt` afterwards. On other systems, install Docker yourself.
 ```Bash
 sudo ./install.sh
 ```
 
+Then install the Python package in the Caldera directory:
+```Bash
+pip3 install -r plugins/builder/requirements.txt
+```
+
+The plugin is not enabled by default. To enable it, stop Caldera, add `- builder` to the `plugins` list in `conf/local.yml`
+(`conf/default.yml` if you start the server with `--insecure`), and start Caldera again. Docker has to run by then, and the
+user who runs Caldera needs access to it. Otherwise the server starts without the plugin, and its log shows an error.
+
 ### Dependencies/Requirements:
 1. Docker
-2. docker-py
+2. Docker Python SDK (the package `docker`, not the older `docker-py`)
 
 ### Sample Ability
 
