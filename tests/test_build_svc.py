@@ -1,7 +1,7 @@
 """Tests for how the build service runs builds and stages their output into the payloads folder.
 
 Docker and Caldera's base service are replaced by small fakes, so the tests need neither a Docker daemon nor a
-Caldera checkout.
+Caldera checkout. They run build commands and commands of agents for real, so they need `sh` and /bin/bash.
 """
 import ast
 import asyncio
@@ -917,19 +917,24 @@ class TestCommandFitsTheSystem:
             assert TARGET in executor.payloads
             assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
 
+    @pytest.mark.parametrize('shell', SHELLS)
     @pytest.mark.parametrize('system', SYSTEMS)
-    def test_command_of_the_ability_stays(self, system, build):
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_command_of_the_ability_stays(self, language, system, shell, build):
         for command in ('.\\' + TARGET + ' --option', './' + TARGET + ' --option', 'echo ' + TARGET):
-            assert build(write_file(), executor=self.make_executor_for(system, command)).command == command
+            executor = self.make_executor_for(system, command, shell, language=language)
+            assert build(write_file(), executor=executor).command == command
 
     @pytest.mark.parametrize('has_payload', [True, False])
+    @pytest.mark.parametrize('shell', SHELLS)
     @pytest.mark.parametrize('system', SYSTEMS)
-    def test_command_that_was_saved_after_an_earlier_build(self, system, has_payload, build, payloads,
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_command_that_was_saved_after_an_earlier_build(self, language, system, shell, has_payload, build, payloads,
                                                            tmp_path_factory):
         """Earlier versions wrote the command for Windows on every system, and saving the ability kept it."""
         if has_payload:
             (payloads / TARGET).write_text(self.PROGRAM)
-        executor = self.make_executor_for(system, '.\\' + TARGET, built='True')
+        executor = self.make_executor_for(system, '.\\' + TARGET, shell, language=language, built='True')
         build(write_file(self.PROGRAM), executor=executor)
         assert self.starts_payload(system, executor.command, tmp_path_factory.mktemp('agent')), executor.command
 
@@ -952,6 +957,8 @@ class TestNamesInTheBuildCommand:
     # What stands before and after a name in a list. Without anything it is a list with one name, as most of them are.
     OTHERS = ((), REFERENCES)
     SYSTEMS, SHELLS = TestCommandFitsTheSystem.SYSTEMS, TestCommandFitsTheSystem.SHELLS
+    # What stands in a build command for the references of one kind, with the name of one
+    KINDS_OF_REFERENCES = {'#{references}': REFERENCES[0], '#{modules}': REFERENCES[-1]}
     # An ability can bring a command of its own
     COMMANDS_AND_SHELLS = tuple(itertools.product((None, './' + TARGET + ' --option'), SHELLS))
 
@@ -1306,22 +1313,37 @@ class TestNamesInTheBuildCommand:
                 assert (repr(executor), repr(others)) == (repr(alone), before)
                 assert executor.payloads == executors[0].payloads
 
+    def test_every_kind_of_reference_is_known(self):
+        found = {word for env in ENVIRONMENTS.values() for word in re.findall(r'#{\w+}', env['build_command'])}
+        assert found == {'#{code}', '#{build_target}', *self.KINDS_OF_REFERENCES}, 'add the kind of a new environment'
+
+    @staticmethod
+    def join_files(names, folder):
+        (folder / TARGET).write_text('\n'.join(['program', *((folder / name).read_text() for name in names)]))
+
     @pytest.mark.parametrize('system', SYSTEMS)
-    @pytest.mark.parametrize('language, reference, left', [
-        pytest.param('csharp', REFERENCES[0], [REFERENCES[0]], id='DLL'),
-        pytest.param(LANGUAGE, REFERENCES[-1], [], id='Go module'),
-    ])
-    def test_every_shell_of_an_entry_is_built_with_its_reference(self, language, reference, left, system, build, fake_docker,
-                                                                 payloads):
-        """The program here is a copy of the reference. The agent gets it, and a DLL too, but no Go module."""
-        names = [reference]
-        for shell in self.SHELLS:
-            executor = TestCommandFitsTheSystem.make_executor_for(system, shell=shell, language=language)
-            executor.payloads = names
-            build(lambda folder: shutil.copy(folder / reference, folder / TARGET), executor=executor)
-            assert executor.payloads == [*left, TARGET]
-            assert (payloads / TARGET).read_text() == 'reference'
-        assert [reference in container.options['command'] for container in fake_docker.created] == [True] * len(self.SHELLS)
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_every_shell_of_an_entry_is_built_with_its_references(self, language, system, build, fake_docker, payloads):
+        """An entry can have one payload or several, also some that its build does not need. The program here is made of all
+        its references. The agent gets it and every payload of the entry, but no Go module that the build has used."""
+        kinds = {kind: [name, name.replace('.', '-2.')] for kind, name in self.KINDS_OF_REFERENCES.items()}
+        used = [name for kind, names in kinds.items() if kind in ENVIRONMENTS[language]['build_command'] for name in names]
+        several = [*(name for pair in zip(*kinds.values()) for name in pair), 'notes.txt']
+        for name in several:
+            Path('plugins', 'other', 'payloads', name).write_text('text of ' + name)
+
+        for names in [*([name] for name in several), several]:
+            references = [name for name in names if name in used]
+            for_agent = [name for name in names if name not in used or name not in kinds['#{modules}']]
+            output = functools.partial(self.join_files, references)
+            for shell in self.SHELLS:
+                executor = TestCommandFitsTheSystem.make_executor_for(system, shell=shell, language=language)
+                executor.payloads = names  # Caldera gives every shell of an entry the same list
+                build(output, executor=executor)
+                command = fake_docker.created[-1].options['command']
+                assert [name for name in names if name in command] == references
+                assert executor.payloads == [*for_agent, TARGET]
+                assert (payloads / TARGET).read_text() == '\n'.join(['program', *('text of ' + name for name in references)])
 
     @pytest.mark.parametrize('value', [*REFERENCES, [None], [42]], ids=repr)
     @pytest.mark.parametrize('language', ENVIRONMENTS)
