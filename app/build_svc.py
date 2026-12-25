@@ -63,7 +63,7 @@ class BuildService(BaseService):
                 elif executor.code and executor.language:
                     executor.HOOKS[executor.language] = self.generate_ability_execution_method
                     if not self._find_value_problem(executor):
-                        await self._read_build_note(executor)
+                        await self._read_build_note(executor, is_start=True)
 
     async def generate_ability_execution_method(self, ability, executor):
         """Set command and payloads for an Ability, and build it if it is new or has changed since its last build
@@ -87,12 +87,16 @@ class BuildService(BaseService):
             await self._read_build_note(executor)
             sources = await self._describe_sources(executor)
             is_built = self._is_built(executor, sources)
-            if not is_built:
+            other = await self._find_other_owner(executor, sources) if not is_built else None
+            if not is_built and not other:
                 problem = self._find_folder_problem() or await self._find_reference_problem(executor)
         if problem:
             self._log_refusal(ability, problem)
             return
-        if not is_built:
+        if other:
+            self.log.warning('%s gets the program of %s. Their build_target is the same file, so give each one of its own.',
+                             self._describe_owner(ability, executor), self._describe_owner(*other))
+        elif not is_built:
             self._lock_build_directory()
             await self._build_executor(ability, executor)
             self.known_builds.add(sources | {self._describe_program(executor)})
@@ -103,7 +107,8 @@ class BuildService(BaseService):
         executor.payloads = [*self._get_own_payloads(executor), executor.build_target]
         if modules:
             executor.additional_info[self.MODULES_NOTE] = ','.join(modules)
-        self._write_build_note(executor, sources)
+        if not other:
+            self._write_build_note(executor, sources)
         if not executor.command or self._is_command_for(executor.build_target, executor):
             executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
 
@@ -181,6 +186,39 @@ class BuildService(BaseService):
         note, program = executor.additional_info.get(self.BUILD_NOTE), self._describe_program(executor)
         return bool(note if program else note == executor.build_target) and self._is_known(sources, program)
 
+    async def _find_other_owner(self, executor, sources):
+        """Find out if the program that is there now is of another executor, while neither of the two has changed since its
+        last build. A new build would only take the program away from the other one, which would then be built again, and so
+        on, because an operation asks for all its abilities again and again.
+
+        :param executor: Executor whose sources did not give the program
+        :type executor: Executor
+        :param sources: What `_describe_sources` tells about it
+        :type sources: frozenset
+        :return: Ability and executor that the program is of, or None if this executor has to be built
+        :rtype: tuple(Ability, Executor)
+        """
+        target, *noted = str(executor.additional_info.get(self.BUILD_NOTE)).split(' ')
+        is_unchanged = sources <= set(noted) if noted else self._is_known(sources, None)
+        if target != executor.build_target or not is_unchanged:
+            return None
+        for ability in await self.data_svc.locate('abilities'):
+            for other in ability.executors:
+                if not self._find_value_problem(other) and self._is_same_program(executor, other) and \
+                        self._is_known(await self._describe_sources(other), self._describe_program(other)):
+                    return ability, other
+
+    def _is_same_program(self, executor, other):
+        """Tell if the programs of two executors are one file. Two names can lead to it, for example `a.donut` and
+        `a.donut.exe`, or `a.bin` and `A.bin` on some disks."""
+        with contextlib.suppress(OSError):
+            return os.path.samefile(*(self._get_payload_path(one.build_target) for one in (executor, other)))
+
+    @staticmethod
+    def _describe_owner(ability, executor):
+        """Name an executor for the log"""
+        return 'Ability {} ({}/{}, {!r})'.format(ability.ability_id, executor.platform, executor.name, executor.build_target)
+
     def _is_known(self, sources, program):
         """Tell if a build of these sources gave this program, or none if that is None"""
         return any(sources | {program} <= build for build in self.known_builds)
@@ -212,7 +250,7 @@ class BuildService(BaseService):
             with contextlib.suppress(OSError), open(path, 'rb') as f:
                 return '{}:{}'.format(name, hashlib.file_digest(f, 'sha256').hexdigest())
 
-    async def _read_build_note(self, executor):
+    async def _read_build_note(self, executor, is_start=False):
         """Learn from the note of an executor what an earlier run of the server has built
 
         Earlier versions did not note what they had built, so that is built once more. Only a Go program stays until
@@ -220,13 +258,16 @@ class BuildService(BaseService):
 
         :param executor: Executor with values that a build accepts
         :type executor: Executor
+        :param is_start: Whether the server starts. Later a note of an earlier version can come back with a changed file.
+        :type is_start: bool
         """
         note = str(executor.additional_info.get(self.BUILD_NOTE) or '')
         if note != self.EARLIER_BUILD_NOTE:
             self.known_builds.add(frozenset(note.split()[1:]))
             return
         sources, program = await self._describe_sources(executor), self._describe_program(executor)
-        if executor.language.startswith('go_') and program and not any(program in build for build in self.known_builds):
+        if executor.language.startswith('go_') and program and \
+                (is_start or not any(program in build for build in self.known_builds)):
             self.known_builds.add(sources | {program})
         self._write_build_note(executor, sources)
 

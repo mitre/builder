@@ -63,6 +63,11 @@ with another name, with a DLL file or Go module that is not there, or with `payl
 built, and the server log shows why. An operation skips such an ability and goes on. If the ability has a `command` of its
 own, the agent still runs that command, but without the built file.
 
+Give every ability a `build_target` of its own, and every system too if an ability has programs for several. Only the
+shells of one entry, as `psh,cmd` above, can share one. All programs are in one folder, so with the same `build_target` the
+program that was built last takes the place of the other one, and all their agents get it. The server log then shows a
+warning with both abilities, and neither is built again until one of them is changed.
+
 ### Changes
 
 The plugin builds an ability when an operation needs it for the first time, and again after a change of its `code`,

@@ -29,6 +29,7 @@ MODULES = [MODULE, 'second.tar']
 PAYLOADS = ('reference.dll', 'second.dll', *MODULES, 'notes.txt')
 OTHER = 'other-'
 CODE = 'first line\n second line'
+BROKEN_CODE = 'code that gives no program'
 OWN_COMMAND = './{} --option'.format(PROGRAM)
 LANGUAGE = 'go_linux'
 NO_ENVIRONMENT = 'pascal'
@@ -54,10 +55,9 @@ class Executor:
 
 
 class Ability:
-    ability_id = ABILITY_ID
 
-    def __init__(self, executors):
-        self.kept = list(executors)
+    def __init__(self, executors, ability_id=ABILITY_ID):
+        self.kept, self.ability_id = list(executors), ability_id
 
     @property
     def executors(self):
@@ -96,7 +96,7 @@ class Docker:
             files = {path.name: path.read_bytes().decode() for path in sorted(Path(folder).iterdir())}
             self.builds.append(dict(image=image, command=command, files=files, folders=[working_dir, volume['bind']]))
             Path(folder, self.target).write_text(json.dumps(self.builds[-1]) + '\n' + uuid4().hex)
-            return dict(StatusCode=self.exit_code)
+            return dict(StatusCode=1 if BROKEN_CODE in files.values() else self.exit_code)
         return types.SimpleNamespace(start=lambda: None, wait=wait, remove=lambda **_: None, short_id='1')
 
 
@@ -149,11 +149,13 @@ def load(path, stubs):
 
 
 async def find_file_path(name, location):
-    return None, next((str(path) for path in (PROGRAMS / name, FILES / name) if path.exists()), None)
+    # The plugin writes the program `a.donut` into the file `a.donut.exe`
+    names = [name] + [name + '.exe'] * name.endswith('.donut')
+    return None, next((str(folder / name) for folder in (PROGRAMS, FILES) for name in names if (folder / name).exists()), None)
 
 
 class Server:
-    """Caldera with the plugin and its abilities, in the current folder."""
+    """Caldera with the plugin and one or several abilities, in the current folder."""
 
     def __init__(self, *abilities):
         SERVERS.append(self)
@@ -173,6 +175,11 @@ class Server:
     @property
     def executors(self):
         return self.list_executors(self.abilities)
+
+    @property
+    def owners(self):
+        """The id of the ability of every executor."""
+        return [ability.ability_id for ability in self.abilities for _ in ability.executors]
 
     async def locate(self, kind):
         return list(self.abilities)
@@ -205,11 +212,14 @@ class Server:
             os.close(self.lock)
             self.lock = None
 
-    def save(self, change=lambda executor: None):
-        """Do what the page of an ability does: get the ability, change it and send all of it back."""
+    def save(self, change=lambda executor: None, numbers=None):
+        """Do what the page of an ability does: get the ability, change it and send all of it back. Only the executors with
+        these numbers are changed, or all of them."""
         self.abilities = self.save_all(self.abilities)
-        for executor in (*self.executors, *self.list_executors(self.written)):
-            change(executor)
+        for executors in (self.executors, self.list_executors(self.written)):
+            for number, executor in enumerate(executors):
+                if numbers is None or number in numbers:
+                    change(executor)
         self.saved = self.save_all(self.abilities)
 
     def use(self):
@@ -355,6 +365,12 @@ def find_changes(language):
     return changes
 
 
+def get_program(given):
+    """The content of the program that a command starts, or None if there is no program."""
+    command, files = given
+    return files[command[2:]]
+
+
 def find_orders(steps, length):
     """Every order of up to so many steps."""
     return [order for number in range(length + 1) for order in itertools.product(steps, repeat=number)]
@@ -455,6 +471,13 @@ class TestChangedAbility:
         assert server.use() == ([('./' + PROGRAM, files)], 1)
         assert 'tar -xf ' + MODULE in server.docker.builds[-1]['command'] and MODULE in server.docker.builds[-1]['files']
 
+    def test_modules_can_be_taken_out_through_their_note(self, start):
+        server = start()
+        server.use()
+        server.save(lambda executor: executor.additional_info.pop('go_modules', None))
+        assert [server.use()[1] for _ in range(2)] == [1, 0]
+        assert 'tar' not in server.docker.builds[-1]['command'] and not {*MODULES} & {*server.docker.builds[-1]['files']}
+
     def test_module_without_a_file_is_not_needed_for_a_finished_program(self, start):
         server = start(payloads=[MODULE])
         first, _ = server.use()
@@ -519,12 +542,141 @@ class TestChangedAbility:
         server.docker.containers.create = change_file
         assert [server.use()[1] for _ in range(3)] == [1, 1, 0]
 
-    def test_ability_with_the_program_name_of_another_one(self, start):
-        server = start()
-        for ability in (*server.abilities, make_ability(code='other code')) * 2:
-            server.abilities = [ability]
-            (_, files), = server.use()[0]
-            assert json.loads(files[PROGRAM])['files']['code.go'] == server.executors[0].code
+
+class TestAbilitiesWithOneProgram:
+    """One rule for every two environments, every two names that lead to one file, and every order of uses, saves, changes
+    and starts: only a change leads to a build, however often each is asked. Everyone gets the program of one of the two as
+    it is now, the one that was changed gets its own, and the log names both if it is not its own."""
+
+    # A name can lead to the file of another one by its end, and on some disks with other capitals or accents
+    NAMES = [(PROGRAM, PROGRAM), ('program.donut', 'program.donut.exe'), (PROGRAM, PROGRAM.upper()),
+             ('pr\u00f6gram.bin', 'pro\u0308gram.bin')]
+    CHANGES = {'code': 'other code', 'no program': BROKEN_CODE, 'back': None, 'name': 'own-{}.bin', 'module': 'other content'}
+
+    @staticmethod
+    def make_abilities(is_one, languages=(LANGUAGE, 'go_windows'), names=NAMES[0]):
+        """Two abilities, or one for two systems. Only the first ability has payloads."""
+        executors = [Executor(language=language, build_target=name, platform=system, code='code of ' + system,
+                              payloads=[payload for payload in PAYLOADS * (system == SYSTEMS[0])
+                                        if payload not in MODULES or is_go(language)])
+                     for language, name, system in zip(languages, names, SYSTEMS)]
+        return [Ability(executors)] if is_one else [Ability(executors[:1]), Ability(executors[1:], OTHER + ABILITY_ID)]
+
+    def change(self, server, kind, number):
+        value = self.CHANGES[kind] or 'code of ' + server.executors[number].platform
+        if kind == 'module':
+            (FILES / (MODULE, OTHER + MODULE)[number]).write_text(value)  # nobody uses the second one
+            server.save()
+        else:
+            field = 'build_target' if kind == 'name' else 'code'
+            server.save(lambda executor: setattr(executor, field, value.format(number)), [number])
+
+    def check(self, abilities, orders, folder, use_new_one, caplog):
+        """Follow each order of steps. A step is a method of the server, or a change and the number of its executor."""
+        for order in orders:
+            path = folder / uuid4().hex
+            make_folder(path)
+            os.chdir(path)
+            server = Server(*Server.save_all(abilities))
+            assert server.use()[1] == 2
+            server.save()
+            used, is_known, is_noted = self.get_values(server), True, True
+            for step in order:
+                if isinstance(step, str):
+                    getattr(server, step)()
+                else:
+                    self.change(server, *step)  # and save it
+                if step == 'use':
+                    is_noted = is_noted and used == self.get_values(server)
+                    used, is_known = self.get_values(server), True
+                elif step == 'start':
+                    is_known = is_noted
+                else:
+                    is_noted = is_known
+            is_changed = [now != before for now, before in zip(self.get_values(server), used)]
+            caplog.clear()
+            given, builds = server.use()
+            if any(is_changed):
+                assert builds > 0, order
+            elif is_known and not self.is_broken(server):
+                assert builds == 0, order
+            self.check_given(server, given, is_changed, use_new_one, caplog, order)
+            if self.is_broken(server):
+                assert server.use()[1] <= 1, order
+            for _ in range(3):
+                caplog.clear()
+                given, builds = server.use()
+                assert builds == 0, order
+                self.check_given(server, given, [False] * 2, use_new_one, caplog, order)
+
+    @staticmethod
+    def get_values(server):
+        module = (FILES / MODULE).read_text()
+        return [(executor.code, executor.build_target, number == 0 and is_go(executor.language) and module)
+                for number, executor in enumerate(server.executors)]
+
+    @staticmethod
+    def is_broken(server):
+        """A build that gives no program is tried again after a start, and takes the program of the other one away."""
+        return any(executor.code == BROKEN_CODE for executor in server.executors)
+
+    @staticmethod
+    def check_given(server, given, is_changed, use_new_one, caplog, order):
+        own = use_new_one(server)
+        programs = [get_program(one) for one in own]
+        names = [repr(executor.build_target) for executor in server.executors]
+        for number, executor in enumerate(server.executors):
+            program = get_program(given[number])
+            assert given[number][0] == own[number][0] and program in programs, order
+            assert program or executor.code == BROKEN_CODE, order
+            assert program == programs[number] or not is_changed[number], order
+            warnings = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING'
+                        and record.getMessage().startswith('Ability {} ({}'.format(server.owners[number], executor.platform))]
+            assert len(warnings) == (program != programs[number]), order
+            for message in warnings:
+                assert all(text in message for text in (*server.owners, *SYSTEMS, *names)), message
+
+    @pytest.mark.parametrize('names', NAMES)
+    @pytest.mark.parametrize('is_one', [False, True])
+    def test_every_order(self, is_one, names, folder, use_new_one, caplog):
+        steps = ['use', 'save', 'start', *itertools.product(self.CHANGES, range(2))]
+        orders = find_orders(steps, 2 if names == self.NAMES[0] else 1)
+        self.check(self.make_abilities(is_one, names=names), orders, folder, use_new_one, caplog)
+
+    @pytest.mark.parametrize('first', ENVIRONMENTS)
+    def test_every_two_environments(self, first, folder, use_new_one, caplog):
+        for second, is_one in itertools.product(ENVIRONMENTS, (False, True)):
+            orders = [(), ('start',), (('code', 0),), (('code', 1), 'start')]
+            self.check(self.make_abilities(is_one, (first, second)), orders, folder, use_new_one, caplog)
+
+    @pytest.mark.parametrize('is_one', [False, True])
+    def test_name_of_its_own_gives_the_own_program(self, is_one, folder):
+        """The warning asks for that, and only one of the two needs another name."""
+        server = Server(*self.make_abilities(is_one))
+        assert [server.use()[1] for _ in range(3)] == [2, 0, 0]
+        self.change(server, 'name', 1)
+        given, builds = server.use()
+        assert builds == 2
+        assert ['code of ' + system in get_program(one) for system, one in zip(SYSTEMS, given)] == [True, True]
+        assert server.use() == (given, 0)
+
+    def test_deleted_ability_does_not_keep_the_program(self, folder):
+        server = Server(*self.make_abilities(False))
+        server.use()
+        del server.abilities[1]
+        (given,), builds = server.use()
+        assert builds == 1 and 'code of ' + SYSTEMS[0] in get_program(given)
+
+    def test_programs_of_an_earlier_version_stay(self, folder):
+        """Nobody knows which of the two gave the program, or whether a module is missing."""
+        abilities = self.make_abilities(False)
+        for executor in Server.list_executors(abilities):
+            executor.payloads, executor.additional_info = [PROGRAM], dict(NOTE_OF_AN_EARLIER_VERSION)
+        (PROGRAMS / PROGRAM).write_text('program of an earlier version')
+        server = Server(*abilities)
+        assert [server.use()[1] for _ in range(3)] == [0, 0, 0]
+        self.change(server, 'code', 0)
+        assert [server.use()[1] for _ in range(3)] == [1, 0, 0]
 
 
 class TestLanguageWithoutEnvironment:
