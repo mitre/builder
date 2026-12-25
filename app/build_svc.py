@@ -854,14 +854,16 @@ class BuildService(BaseService):
 
     @staticmethod
     def _get_csharp_references(executor):
-        """Get C# DLL references
+        """Get C# DLL references. After a build the program is in the payloads too, and it can also be a DLL.
 
         :param executor: Executor to get references for
         :type executor: Executor
         :return: C# DLLs
         :rtype: List[str]
         """
-        return [p for p in executor.payloads if p.endswith('.dll')] if executor.language == 'csharp' else []
+        if executor.language != 'csharp':
+            return []
+        return [p for p in executor.payloads if p.endswith('.dll') and p != executor.build_target]
 
     def _get_go_modules(self, executor):
         """Get Golang modules. After a build they are no longer in the payloads, but in a note. Modules in the payloads take

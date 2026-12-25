@@ -2,6 +2,7 @@
 
 Docker and Caldera are replaced by small stand-ins, so the tests need neither a Docker daemon nor a Caldera checkout.
 """
+import ast
 import asyncio
 import copy
 import functools
@@ -9,6 +10,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import types
@@ -41,6 +43,14 @@ NOTE_OF_AN_EARLIER_VERSION = {'built': 'True', 'build_error': 'False'}
 
 with open(PLUGIN_DIR / 'conf' / 'environments.yml', encoding='utf-8') as fh:
     ENVIRONMENTS = yaml.safe_load(fh)['enabled']
+
+
+def find_ends():
+    """Every end of a file name that the plugin knows, because some of them have a meaning for it."""
+    texts = [node.value for path in (PLUGIN_DIR / 'app').rglob('*.py')
+             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8')))
+             if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    return sorted({end for text in texts if not re.search(r'\s', text) for end in re.findall(r'\.[a-z]+', text)})
 
 
 class Executor:
@@ -380,9 +390,9 @@ def find_changes(language):
 
 
 def get_program(given):
-    """The content of the program that a command starts, or None if there is no program."""
-    command, files = given
-    return files[command[2:]]
+    """The content of the program that a command starts, or None if there is no program or no command."""
+    command, files = given or (None, {})
+    return command and files[command[2:].split()[0]]
 
 
 def find_orders(steps, length):
@@ -571,29 +581,40 @@ class TestChangedAbility:
         assert [server.use()[1] for _ in range(3)] == [1, 1, 0]
 
 
+class OneOfThem:
+    """A server where a change reaches only one of its executors."""
+
+    def __init__(self, server, number):
+        self.start, self.save = server.start, functools.partial(server.save, numbers=[number])
+
+
 class TestAbilitiesWithOneProgram:
-    """One rule for every two environments, every two names that lead to one file, and every order of uses, saves, changes
-    and starts: only a change leads to a build, however often each is asked. Everyone gets the program of one of the two as
-    it is now, the one that was changed gets its own, and the log names both if it is not its own."""
+    """One rule for every number of abilities, every two environments, every two names that lead to one file, everything
+    that can be different between two, and every order of uses, saves, changes and starts: only a change leads to a build,
+    however often each is asked. Everyone gets the program of one of them as it is now, the one that was changed gets its
+    own, and the log names both if it is not its own."""
 
     # A name can lead to the file of another one by its end, and on some disks with other capitals or accents
     NAMES = [(PROGRAM, PROGRAM), ('program.donut', 'program.donut.exe'), (PROGRAM, PROGRAM.upper()),
              ('pr\u00f6gram.bin', 'pro\u0308gram.bin')]
+    # Two names that lead to two files on every disk
+    OWN_NAMES = (PROGRAM, OTHER + PROGRAM)
     CHANGES = {'code': 'other code', 'no program': BROKEN_CODE, 'name': 'own-{}.bin', 'module': 'other content'}
 
     @staticmethod
-    def make_abilities(is_one, languages=(LANGUAGE, 'go_windows'), names=NAMES[0]):
-        """Two abilities, or one for two systems. Only the first ability has payloads."""
-        executors = [Executor(language=language, build_target=name, platform=system, code='code of ' + system,
-                              payloads=[payload for payload in PAYLOADS * (system == SYSTEMS[0])
+    def make_abilities(is_one, languages=(LANGUAGE, 'go_windows'), names=NAMES[0], users=(0,)):
+        """One ability for each name, or one for two systems. Only those with the numbers of `users` have payloads."""
+        executors = [Executor(language=language, build_target=name, platform=system, code='code number {}'.format(number),
+                              payloads=[payload for payload in PAYLOADS * (number in users)
                                         if payload not in MODULES or is_go(language)])
-                     for language, name, system in zip(languages, names, SYSTEMS)]
-        return [Ability(executors)] if is_one else [Ability(executors[:1]), Ability(executors[1:], OTHER + ABILITY_ID)]
+                     for number, (language, name, system) in enumerate(zip(languages, names, itertools.cycle(SYSTEMS)))]
+        return [Ability(executors)] if is_one else [
+            Ability([executor], '{}-{}'.format(ABILITY_ID, number)) for number, executor in enumerate(executors)]
 
     def change(self, server, kind, number):
-        """Change one of the two and save it."""
+        """Change one of them and save it."""
         if kind == 'module':
-            (FILES / (MODULE, OTHER + MODULE)[number]).write_text(self.CHANGES[kind])  # nobody uses the second one
+            (FILES / (OTHER + MODULE if number else MODULE)).write_text(self.CHANGES[kind])  # only the first one has modules
             server.save()
         else:
             field = 'build_target' if kind == 'name' else 'code'
@@ -611,7 +632,7 @@ class TestAbilitiesWithOneProgram:
             make_folder(path)
             os.chdir(path)
             server = Server(*Server.save_all(abilities))
-            assert server.use()[1] == 2
+            assert server.use()[1] == len([one for one in use_new_one(server) if one])
             server.save()
             used, is_known, is_noted = self.get_values(server), True, True
             for step in order:
@@ -629,20 +650,30 @@ class TestAbilitiesWithOneProgram:
                 else:
                     is_noted = is_known
             is_changed = [now != before for now, before in zip(self.get_values(server), used)]
+            has_own = [self.read_program(executor) == get_program(own)
+                       for executor, own in zip(server.executors, use_new_one(server))]
             caplog.clear()
             given, builds = server.use()
             if any(is_changed):
-                assert builds > 0, order
+                assert builds > 0 or all(own for own, now in zip(has_own, is_changed) if now), order
             elif is_known and not self.is_broken(server):
                 assert builds == 0, order
             self.check_given(server, given, is_changed, use_new_one, caplog, order)
             if self.is_broken(server):
                 assert server.use()[1] <= 1, order
-            for _ in range(3):
-                caplog.clear()
-                given, builds = server.use()
-                assert builds == 0, order
-                self.check_given(server, given, [False] * 2, use_new_one, caplog, order)
+            self.check_that_builds_end(server, use_new_one, caplog, order)
+
+    def check_that_builds_end(self, server, use_new_one, caplog, order):
+        for _ in range(3):
+            caplog.clear()
+            given, builds = server.use()
+            assert builds == 0, order
+            self.check_given(server, given, [False] * len(given), use_new_one, caplog, order)
+
+    @staticmethod
+    def read_program(executor):
+        """The content of the program that is there under the name of an executor."""
+        return Server.read_first_line(asyncio.run(find_file_path(executor.build_target, 'payloads'))[1])
 
     @staticmethod
     def get_values(server):
@@ -659,19 +690,24 @@ class TestAbilitiesWithOneProgram:
     def check_given(server, given, is_changed, use_new_one, caplog, order):
         own = use_new_one(server)
         programs = [get_program(one) for one in own]
-        names = [repr(executor.build_target) for executor in server.executors]
-        for number, executor in enumerate(server.executors):
+        owners = ['Ability {} ({}/{}, {!r})'.format(owner, executor.platform, executor.name, executor.build_target)
+                  for owner, executor in zip(server.owners, server.executors)]
+        for number, owner in enumerate(owners):
             program = get_program(given[number])
-            assert given[number][0] == own[number][0] and program in programs, order
-            assert program or executor.code == BROKEN_CODE, order
+            assert (given[number] and given[number][0]) == (own[number] and own[number][0]), order
+            assert program in programs, order
+            assert program or not programs[number], order
             assert program == programs[number] or not is_changed[number], order
             warnings = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING'
-                        and record.getMessage().startswith('Ability {} ({}'.format(server.owners[number], executor.platform))]
+                        and record.getMessage().startswith(owner)]
             assert len(warnings) == (program != programs[number]), order
             for message in warnings:
-                assert all(text in message for text in (*server.owners, *SYSTEMS, *names)), message
+                assert any(other in message for other, its in zip(owners, programs) if its == program), message
 
-    @pytest.mark.parametrize('names', NAMES)
+    def test_subjects_are_found(self):
+        assert {'.dll', '.tar', '.donut'} <= set(find_ends())
+
+    @pytest.mark.parametrize('names', [*NAMES, OWN_NAMES])
     @pytest.mark.parametrize('is_one', [False, True])
     def test_every_order(self, is_one, names, folder, use_new_one, caplog):
         changes = [*itertools.product((*self.CHANGES, 'back'), range(2))]
@@ -686,6 +722,36 @@ class TestAbilitiesWithOneProgram:
             orders = [(), ('start',), (('code', 0),), (('code', 1), 'start')]
             self.check(self.make_abilities(is_one, (first, second)), orders, folder, use_new_one, caplog)
 
+    @pytest.mark.parametrize('end', find_ends())
+    def test_every_end_of_the_name(self, end, folder, use_new_one, caplog):
+        for language, is_one in itertools.product(ENVIRONMENTS, (False, True)):
+            abilities = self.make_abilities(is_one, [language] * 2, ['program' + end] * 2, users=(0, 1))
+            self.check(abilities, [(), ('start',), (('code', 0),), (('code', 1), 'start')], folder, use_new_one, caplog)
+
+    @pytest.mark.parametrize('number', [3, 4])
+    def test_every_number_of_abilities(self, number, folder, use_new_one, caplog):
+        """Everyone in turn is the one that is changed, and the one that has a program of its own or is not built."""
+        orders = find_orders(['use', 'save', 'start', *itertools.product(self.CHANGES, range(number))], 1)
+        for single, name in itertools.product(range(number + 1), (OTHER + PROGRAM, 'no plain name')):
+            names = [name if one == single else PROGRAM for one in range(number)]
+            self.check(self.make_abilities(False, [LANGUAGE] * number, names), orders, folder, use_new_one, caplog)
+
+    @pytest.mark.parametrize('language, change', [
+        (language, change) for language in ENVIRONMENTS for change in find_changes(language)])
+    def test_everything_that_can_be_different(self, language, change, folder, use_new_one, caplog):
+        """The first one, the second one or both are changed."""
+        for numbers in ([0], [1], [0, 1]):
+            path = folder / uuid4().hex
+            make_folder(path)
+            os.chdir(path)
+            server = Server(*self.make_abilities(False, [language] * 2, users=(0, 1)))
+            server.use()
+            server.save()
+            for number in numbers:
+                find_changes(language)[change][0](OneOfThem(server, number))
+            server.use()
+            self.check_that_builds_end(server, use_new_one, caplog, numbers)
+
     @pytest.mark.parametrize('is_one', [False, True])
     def test_name_of_its_own_gives_the_own_program(self, is_one, folder):
         """The warning asks for that, and only one of the two needs another name."""
@@ -694,7 +760,7 @@ class TestAbilitiesWithOneProgram:
         self.change(server, 'name', 1)
         given, builds = server.use()
         assert builds == 2
-        assert ['code of ' + system in get_program(one) for system, one in zip(SYSTEMS, given)] == [True, True]
+        assert ['code number {}'.format(number) in get_program(one) for number, one in enumerate(given)] == [True, True]
         assert server.use() == (given, 0)
 
     def test_deleted_ability_does_not_keep_the_program(self, folder):
@@ -702,7 +768,7 @@ class TestAbilitiesWithOneProgram:
         server.use()
         del server.abilities[1]
         (given,), builds = server.use()
-        assert builds == 1 and 'code of ' + SYSTEMS[0] in get_program(given)
+        assert builds == 1 and 'code number 0' in get_program(given)
 
     def test_programs_of_an_earlier_version_stay(self, folder):
         """Nobody knows which of the two gave the program, or whether a module is missing."""
