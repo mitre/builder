@@ -72,21 +72,28 @@ warning with both abilities, and neither is built again until one of them is cha
 
 The plugin builds an ability when an operation needs it for the first time, and again after a change of its `code`,
 `language`, `build_target` or `payloads`, of the content of a DLL file or Go module, or of its environment in
-`conf/environments.yml`. Agents never get the program from before a change, also if the changed ability cannot be built.
+`conf/environments.yml`. It also does so if the program in `plugins/builder/payloads` is gone or is another one than it has
+built, so a program that you replace by hand, for example with a signed copy, does not stay. Agents do not get the program
+from before a change, also if the changed ability cannot be built. The only exception is a new `language` without an
+environment, see below.
 
 After a build the `payloads` have the program in place of the Go modules, and `go_modules` in the `additional_info` keeps
-the names of the modules for the next build. To use other modules, add all of them to `payloads`.
+the names of the modules for the next build. To use other modules, add all of them to `payloads`. To use none any more,
+make `go_modules` empty in the file of the ability or through the API. Who changes an ability through the API has to send
+its `additional_info` back too.
 
 If no environment has the `language` of an ability, the server log shows a warning, and an operation skips the ability
 unless it has a `command` of its own. Caldera asks the plugin only about languages that it knew at the start of the server.
 So start the server again after you gave an ability such a language, or after you added one to `conf/environments.yml`.
+Until then there is no warning, and agents still get the program of an ability that was built with its earlier language.
 
 The plugin knows after a new start only of builds that are noted in the file of the ability. Saving the ability in the
-editor after it was used writes that note. Without it the ability is built once more after a start.
+editor writes that note. Use the ability once more right before you save it: Caldera reads a changed file again after some
+time, and with it the note from before the last build. Without the note the ability is built once more after every start.
 
-Earlier versions did not note what they had built, so their abilities are built once more too, except for those in Go:
-their programs stay until you change the ability. Those versions did not keep the names of Go modules either, so add them
-to `payloads` again before you change such an ability.
+Earlier versions did not note what they had built, so their abilities are built once more after every start too, until you
+save them in this way. Only those in Go keep their programs until you change the ability. Those versions did not keep the
+names of Go modules either, so add them to `payloads` again before you change such an ability.
 
 ### Folders
 
