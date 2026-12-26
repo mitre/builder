@@ -5,7 +5,7 @@ from plugins.builder.app.builder_gui import BuilderGUI
 
 name = 'builder'
 description = 'Dynamically compile ability code via docker containers'
-address = '/plugin/builder/gui'
+address = None
 access = BaseWorld.Access.RED
 
 
@@ -15,10 +15,8 @@ async def enable(services):
     build_svc = BuildService(services)
     await build_svc.stage_enabled_dockers()
 
-    envs = environments['enabled']
-    builder_gui = BuilderGUI(services, name, description, envs)
+    builder_gui = BuilderGUI(services, environments['enabled'])
     app = services.get('app_svc').application
-    app.router.add_route('GET', '/plugin/builder/gui', builder_gui.splash)
     app.router.add_route('GET', '/plugin/builder/environment', builder_gui.get_environments)
 
 
