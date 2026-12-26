@@ -41,8 +41,10 @@ class Core:
         settings = dict(BaseWorld.get_config(), plugins=[PLUGIN.name], exfil_dir='exfil', reports_dir='reports')
         BaseWorld.apply_config('main', settings, apply_hash=True)
         shutil.copytree(PLUGIN, folder / 'plugins' / PLUGIN.name, ignore=shutil.ignore_patterns('.git', 'tests'))
-        for name in ('static', *('data/' + kind for kind in DataService().schema)):
-            (folder / name).mkdir(parents=True)
+        (folder / 'static').mkdir()
+        for kind in (PLUGIN.parents[1] / 'data').iterdir():
+            if kind.is_dir():
+                (folder / 'data' / kind.name).mkdir(parents=True)
         monkeypatch.chdir(folder)
 
         self.app = web.Application(middlewares=[pass_option_middleware, request_size_middleware])
@@ -65,8 +67,12 @@ class Core:
         self.client = await aiohttp_client(self.app)
         return self
 
-    async def ask(self, method, path, team='red', **options):
+    def routes(self):
+        """-> [(method, address)] of what the plugin answers."""
+        return sorted({(route.method, route.resource.canonical) for route in self.services['app_svc'].plugin_routes})
+
+    async def ask(self, method, path, team='red', headers=None, **options):
         """-> The status and the answer to a user of this team, or without a team to somebody without a login. The key of any other team is wrong."""
-        headers = {HEADER_API_KEY: self.keys.get(team, 'wrong')} if team else {}
+        headers = {**(headers or {}), **({HEADER_API_KEY: self.keys.get(team, 'wrong')} if team else {})}
         async with self.client.request(method, path, headers=headers, allow_redirects=False, **options) as answer:
             return answer.status, await (answer.json() if answer.content_type == 'application/json' else answer.text())

@@ -10,8 +10,9 @@ PLUGIN = Path(__file__).resolve().parents[1]
 API = '/api/v2/'
 PLACE = f'{API}plugins/{PLUGIN.name}/'
 PLACE_BEFORE = f'/plugin/{PLUGIN.name}/'
-# A text that begins with a slash, and wherever it stands an address of the kinds that a program asks
-ADDRESS = re.compile(r"""(?:(?<=['"`])/(?=[A-Za-z])|(?<![A-Za-z_.-])/(?=(?:api|plugins?|file)/))[^\s'"`?#)]+""")
+# A text that begins with a slash, and wherever it stands an address of the kinds that a program asks. In a text it can lack the slash.
+ADDRESS = re.compile(r"""(?:(?<=['"`])(?:/(?=[A-Za-z])|(?=(?:api|plugin|file)/))|(?<![A-Za-z_.-])/(?=(?:api|plugins?|file)/))[^\s'"`?#)]+""")
+FILLED_IN = re.compile(r"""\$\{[^{}]*\}|\bhttps?://[^/\s'"`]+""")
 CALL = re.compile(r"""(?:\$api(?:\.(?P<method>\w+))?|\bfetch|\baxios(?:\.\w+)?|\brestRequest|\bapiV2)\(\s*""")
 IS_NAMED = re.compile(r"""(['"`])/[^'"`]*\1\s*[,)]""")
 METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
@@ -23,13 +24,13 @@ OTHER = {
 
 
 def read_files():
-    """{path: text} of each file of the plugin except the tests. What a page fills in while it runs is a 0."""
+    """{path: text} of each file of the plugin except the tests. What a page fills in while it runs is a 0, and so is a host."""
     found = {}
     for path in sorted(PLUGIN.rglob('*')):
         name = path.relative_to(PLUGIN)
         if path.is_file() and name.parts[0] != 'tests' and not any(part.startswith('.') or part == '__pycache__' for part in name.parts):
             try:
-                found[str(name)] = re.sub(r'\$\{[^{}]*\}', '0', path.read_text(encoding='utf-8'))
+                found[str(name)] = FILLED_IN.sub('0', path.read_text(encoding='utf-8'))
             except UnicodeDecodeError:
                 continue  # a program or a picture
     return found
@@ -42,10 +43,6 @@ def find_addresses(files):
         methods = {call.end() + 1: call['method'] for call in CALL.finditer(text)}
         found += [(file, (methods.get(address.start()) or '').upper() or None, address[0]) for address in ADDRESS.finditer(text)]
     return found
-
-
-def routes_of(core):
-    return sorted({(route.method, route.resource.canonical) for route in core.services['app_svc'].plugin_routes})
 
 
 async def is_served(core, method, address):
@@ -68,7 +65,7 @@ def test_every_request_of_a_page_names_its_address():
 
 
 async def test_every_route_is_in_its_place_and_needs_a_login(core):
-    routes = routes_of(core)
+    routes = core.routes()
     assert len(routes) >= 1
     assert [address for _, address in routes if not address.startswith(PLACE)] == []
     for method, address in routes:
@@ -79,13 +76,13 @@ async def test_every_route_is_in_its_place_and_needs_a_login(core):
 async def test_every_route_asks_for_the_login_itself(start_core):
     """The API of an older Caldera has no place for plugins. There the routes answer without it, so its check does not run."""
     core = await start_core(has_api=False)
-    for method, address in routes_of(core):
+    for method, address in core.routes():
         answers = {team: (await core.ask(method, address, team, json={}))[0] for team in (None, 'nobody', *core.keys)}
         assert (answers.pop(None), answers.pop('nobody')) == (302, 302), (method, address)
         assert not {302, 401, 403, 404} & set(answers.values()), (method, address, answers)
 
 
 async def test_nothing_answers_at_the_places_before(core):
-    before = [(method, address.replace(PLACE, PLACE_BEFORE)) for method, address in routes_of(core)]
+    before = [(method, address.replace(PLACE, PLACE_BEFORE)) for method, address in core.routes()]
     for method, address in [*before, ('GET', PLACE_BEFORE + 'gui')]:
         assert (await core.ask(method, address, json={}))[0] == 404, (method, address)
