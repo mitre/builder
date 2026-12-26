@@ -6,7 +6,7 @@ const envs = ref();
 
 onMounted(async () => {
   try {
-    const res = await $api.get("/plugin/builder/environment");
+    const res = await $api.get("/api/v2/plugins/builder/environment");
     envs.value = res.data;
   } catch (error) {
     console.error(error);

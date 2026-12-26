@@ -17,7 +17,7 @@ async def enable(services):
 
     builder_gui = BuilderGUI(services, environments['enabled'])
     app = services.get('app_svc').application
-    app.router.add_route('GET', '/plugin/builder/environment', builder_gui.get_environments)
+    app.router.add_route('GET', '/api/v2/plugins/builder/environment', builder_gui.get_environments)
 
 
 async def expansion(services):
