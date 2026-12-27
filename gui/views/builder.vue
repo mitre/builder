@@ -1,17 +1,22 @@
 <script setup>
-import { ref, inject, onMounted } from "vue";
+import { ref, inject, onBeforeUnmount, onMounted } from "vue";
 import { toast } from "bulma-toast";
 
 const $api = inject("$api");
 
 const envs = ref();
+let isLeft = false;
 
-onMounted(async () => {
+// The server may only be starting: without an answer the page asks again every five seconds, and says so once
+async function readEnvironments(isAgain = false) {
+  if (isLeft) return;
   try {
     const res = await $api.get("/api/v2/plugins/builder/environment");
     envs.value = res.data;
   } catch (error) {
     console.error(error);
+    setTimeout(() => readEnvironments(true), 5000);
+    if (isAgain) return;
     toast({
       message: document.createTextNode(`The list of environments could not be read. ${error.response?.data?.error || ""}`),
       type: "is-danger",
@@ -21,7 +26,10 @@ onMounted(async () => {
       duration: 5000,
     });
   }
-});
+}
+
+onMounted(() => readEnvironments());
+onBeforeUnmount(() => { isLeft = true; });
 </script>
 
 <template lang="pug">

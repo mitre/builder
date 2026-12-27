@@ -20,13 +20,14 @@ const get = async (path) => {
   if (!response.ok) throw new Error(`${response.status} for ${path}`);
   return { data: await response.json() };
 };
-const known = { ref: (value) => ({ value }), inject: () => ({ get }), onMounted: (run) => opened.push(run),
+const known = { ref: (value) => ({ value }), inject: () => ({ get }), onMounted: (run) => opened.push(run), onBeforeUnmount: () => {},
   toast: ({ message }) => told.push(message.text ?? { html: message }) };
 const script = text.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import\s*{([^}]*)}\s*from.*$/gm, 'const {$1} = known;');
 const [, entry, name, list] = text.match(/tr\(v-for="\((\w+), (\w+)\) in (\w+)"/);
 const [head, cells] = [/^ +th (.*)$/gm, /^ +td {{ (.*) }}$/gm].map((line) => [...text.matchAll(line)].map(([, words]) => words));
 (async () => {
-  const shown = new Function('known', `${script}; return ${list};`)(known);
+  // What the page puts off until later does not come here, see test_page_start.py
+  const shown = new Function('known', 'setTimeout', `${script}; return ${list};`)(known, () => {});
   await Promise.all(opened.map((run) => run()));
   const rows = Object.entries(shown.value ?? {}).map(([key, value]) => cells.map((code) => new Function(entry, name, `return ${code};`)(value, key)));
   console.log(JSON.stringify([head, rows, told]));
