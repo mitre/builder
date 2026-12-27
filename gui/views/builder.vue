@@ -39,21 +39,22 @@ onBeforeUnmount(() => { isLeft = true; });
 
 .content
 <!-- a table with a list of envs -->
-  table.table.is-fullwidth
-    thead
-      tr
-        th Name
-        th Docker image
-        th File extension
-        th Working directory
-        th Build command
-    tbody
-      tr(v-for="(env, name) in envs" :key="name")
-        td {{ name }}
-        td {{ env.docker }}
-        td {{ env.extension }}
-        td {{ env.workdir }}
-        td {{ env.build_command }}
+  .table-container
+    table.table.is-fullwidth
+      thead
+        tr
+          th Name
+          th Docker image
+          th File extension
+          th Working directory
+          th Build command
+      tbody
+        tr(v-for="(env, name) in envs" :key="name")
+          td {{ name }}
+          td {{ env.docker }}
+          td {{ env.extension }}
+          td {{ env.workdir }}
+          td {{ env.build_command }}
 .is-flex.is-align-items-center.is-justify-content-center
     a.button.is-primary(href="/docs/Dynamically-Compiled-Payloads.html" target="_blank")
         span Read more about using Builder to create dynamically-compiled payloads here:
@@ -61,3 +62,16 @@ onBeforeUnmount(() => { isLeft = true; });
             font-awesome-icon(icon="fas fa-angle-right")
 
 </template>
+
+<style scoped>
+/* A name can be long, without a space */
+td {
+  max-width: var(--size-col);
+  overflow-wrap: break-word;
+}
+/* The command takes the room that the others leave */
+td:last-child {
+  max-width: none;
+  overflow-wrap: anywhere;
+}
+</style>
