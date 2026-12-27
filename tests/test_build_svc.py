@@ -824,6 +824,22 @@ class TestEveryPayloadIsComplete:
             build(write_file(), executor=make_executor(language=language))
             assert is_build_output(payloads / TARGET)
 
+    @pytest.mark.parametrize('command', [None, './%s with a word' % TARGET])
+    @pytest.mark.parametrize('language', ENVIRONMENTS)
+    def test_there_is_a_command_only_for_a_program(self, language, command, build, payloads):
+        """Without a command Caldera gives no step, and refuses one that somebody adds by hand. The command that the
+        author of an ability wrote stays."""
+        builds = {'with an error': (write_file('part'), 1), 'without output': (lambda build_dir: None, 0), 'good': (write_file(), 0)}
+        for name in ('with an error', 'without output', 'good', 'with an error', 'good'):
+            output, exit_code = builds[name]
+            executor = make_executor(language=language, code=name)
+            executor.command = command
+            for _ in range(2):  # the second time there is nothing to build
+                build(output, exit_code=exit_code, executor=executor)
+                assert is_build_output(payloads / TARGET) == (name == 'good')
+                assert bool(executor.command) == bool(command or name == 'good')
+                assert not command or executor.command == command
+
     def test_build_with_an_error_is_tried_once(self, build, fake_docker):
         executor = make_executor()
         for _ in range(3):
@@ -1104,7 +1120,8 @@ class TestNamesInTheBuildCommand:
         the build has to have the file of every reference in that command."""
         files, not_there = [], []
         payloads = executor.payloads if isinstance(executor.payloads, list) else []
-        references = [name for name in payloads if name != executor.build_target]
+        noted = filter(None, str(executor.additional_info.get(svc.MODULES_NOTE) or '').split(','))
+        references = [name for name in (*payloads, *noted) if name != executor.build_target]
         for name in references:
             with contextlib.suppress(OSError, ValueError, TypeError):
                 path = Path('plugins', 'other', 'payloads', name)
@@ -1116,7 +1133,7 @@ class TestNamesInTheBuildCommand:
         def output(folder):
             words = re.split(r'[\s,:"]', fake_docker.created[-1].options['command'])
             not_there.extend(name for name in references if name in words and not (folder / name).is_file())
-            write_file()(folder)
+            write_file(name=executor.build_target)(folder)
 
         fake_docker.output = output
         try:
@@ -1182,7 +1199,8 @@ class TestNamesInTheBuildCommand:
             plain = run(command)
             assert self.PLAIN in ''.join(plain), 'the programs were not called'
             refused, accepted = [], []
-            names = [name + end for name in self.find_names()]
+            # The note about modules is a list: a comma stands between two names, and without a name there is no module
+            names = [name + end for name in self.find_names() if field != build_svc.MODULES_NOTE or name and ',' not in name]
             for name, command_and_shell in zip(names, itertools.cycle(self.COMMANDS_AND_SHELLS)):
                 ability, executor = self.make_ability(field, name, language, system, others, *command_and_shell)
                 state = repr((ability, executor))

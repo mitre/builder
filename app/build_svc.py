@@ -110,7 +110,9 @@ class BuildService(BaseService):
         if not other:
             self._write_build_note(executor, sources)
         if not executor.command or self._is_command_for(executor.build_target, executor):
-            executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform)
+            # Without a program there is nothing to start. An agent would only say that it does not find it.
+            executor.command = self._build_command_block_syntax(payload=executor.build_target, platform=executor.platform) \
+                if self._describe_program(executor) else None
 
     async def stage_enabled_dockers(self):
         """Clear away what an earlier run left behind and start downloading docker images"""

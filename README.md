@@ -105,7 +105,7 @@ The first start downloads the docker images of all environments in `conf/environ
 and the server answers only after that.
 
 The output of a build becomes a payload if the build command ends with exit code 0. Otherwise the server log shows the
-exit code, and there is no payload.
+exit code, and there is no payload. An ability without a command of its own then gives no step.
 
 Keep no files of your own in `plugins/builder/build`: what looks like the folder of an earlier build is removed when the
 server starts.

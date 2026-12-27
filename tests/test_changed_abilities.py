@@ -557,8 +557,8 @@ class TestChangedAbility:
         for current, exit_code in ((first, 0), (value, 1), (first, 0), (value, 0)):
             server.docker.exit_code = exit_code
             set_field(field, current)(server)
-            (_, files), = server.use()[0]
-            assert bool(files[server.executors[0].build_target]) == (exit_code == 0)
+            given, = server.use()[0]
+            assert bool(get_program(given)) == bool(given) == (exit_code == 0)
 
     def test_program_is_not_given_while_a_build_after_a_change_ends_early(self, start):
         server = start()
@@ -697,7 +697,8 @@ class TestAbilitiesWithOneProgram:
                   for owner, executor in zip(server.owners, server.executors)]
         for number, owner in enumerate(owners):
             program = get_program(given[number])
-            assert (given[number] and given[number][0]) == (own[number] and own[number][0]), order
+            if own[number] or not program:  # what gives no program can still get that of the other one
+                assert (given[number] and given[number][0]) == (own[number] and own[number][0]), order
             assert program in programs, order
             assert program or not programs[number], order
             assert program == programs[number] or not is_changed[number], order
