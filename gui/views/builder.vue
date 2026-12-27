@@ -72,6 +72,7 @@ td {
 /* The command takes the room that the others leave */
 td:last-child {
   max-width: none;
+  min-width: var(--size-field);
   overflow-wrap: anywhere;
 }
 </style>
