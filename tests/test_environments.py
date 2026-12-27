@@ -36,6 +36,13 @@ async def test_a_body_changes_nothing(core):
 
 @needs_node
 async def test_page_shows_every_environment(core):
-    head, rows = await read_table(str(core.client.make_url('')).rstrip('/'), {HEADER_API_KEY: core.keys['red']})
-    assert head == ['Name', *COLUMNS]
+    head, rows, told = await read_table(str(core.client.make_url('')).rstrip('/'), {HEADER_API_KEY: core.keys['red']})
+    assert (head, told) == (['Name', *COLUMNS], [])
     assert rows == [[name, *(environment[key] for key in COLUMNS.values())] for name, environment in _environments().items()]
+
+
+@needs_node
+@pytest.mark.parametrize('refusal', [{}, dict(error='The reason.')], ids=['without a reason', 'with a reason'])
+async def test_page_says_that_the_environments_could_not_be_read(refusal):
+    _, rows, (told,) = await read_table(refusal=refusal)
+    assert (rows, told.strip()) == ([], ' '.join(['The list of environments could not be read.', *refusal.values()]))

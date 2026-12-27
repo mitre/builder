@@ -1,5 +1,7 @@
 <script setup>
 import { ref, inject, onMounted } from "vue";
+import { toast } from "bulma-toast";
+
 const $api = inject("$api");
 
 const envs = ref();
@@ -10,6 +12,14 @@ onMounted(async () => {
     envs.value = res.data;
   } catch (error) {
     console.error(error);
+    toast({
+      message: document.createTextNode(`The list of environments could not be read. ${error.response?.data?.error || ""}`),
+      type: "is-danger",
+      position: "bottom-right",
+      dismissible: true,
+      pauseOnHover: true,
+      duration: 5000,
+    });
   }
 });
 </script>
