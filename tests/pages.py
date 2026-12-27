@@ -20,8 +20,8 @@ const get = async (path) => {
   if (!response.ok) throw new Error(`${response.status} for ${path}`);
   return { data: await response.json() };
 };
-const toast = ({ message }) => told.push(message.text ?? { html: message });
-const known = { ref: (value) => ({ value }), inject: () => ({ get }), onMounted: (run) => opened.push(run), toast };
+const known = { ref: (value) => ({ value }), inject: () => ({ get }), onMounted: (run) => opened.push(run),
+  toast: ({ message }) => told.push(message.text ?? { html: message }) };
 const script = text.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import\s*{([^}]*)}\s*from.*$/gm, 'const {$1} = known;');
 const [, entry, name, list] = text.match(/tr\(v-for="\((\w+), (\w+)\) in (\w+)"/);
 const [head, cells] = [/^ +th (.*)$/gm, /^ +td {{ (.*) }}$/gm].map((line) => [...text.matchAll(line)].map(([, words]) => words));
