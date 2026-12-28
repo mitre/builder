@@ -10,6 +10,10 @@ access = BaseWorld.Access.RED
 
 
 async def enable(services):
+    """Read the build environments, clear away earlier builds, download the Docker images and add the route of the page.
+
+    :param services: services of Caldera by name
+    """
     environments = BaseWorld.strip_yml('plugins/builder/conf/environments.yml')[0]
     BaseWorld.apply_config('build', environments)
     build_svc = BuildService(services)
@@ -21,6 +25,10 @@ async def enable(services):
 
 
 async def expansion(services):
+    """Let Caldera build the code of an ability whenever it plans a step, and read what earlier runs have built. Called when all plugins are enabled.
+
+    :param services: services of Caldera by name; build_svc is used
+    """
     build_svc = services.get('build_svc')
     # An ability can get another language while the server runs
     for language in BaseWorld.get_config(prop='enabled', name='build'):

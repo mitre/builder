@@ -17,6 +17,7 @@ from app.utility.base_service import BaseService
 
 
 class BuildService(BaseService):
+    """Compiles the code of abilities into programs, in Docker containers, and gives each executor its program as a payload and the command that starts it."""
 
     # Every container carries this label. Its value is the build folder, so each installation finds only its own.
     CONTAINER_LABEL = 'caldera.builder.build_directory'
@@ -30,6 +31,10 @@ class BuildService(BaseService):
     MODULES_NOTE = 'go_modules'
 
     def __init__(self, services):
+        """Set the folders, names and limits of a build, and connect to Docker with the settings of the environment.
+
+        :param services: services of Caldera by name; file_svc and data_svc are used
+        """
         self.log = self.add_service('build_svc', self)
         self.file_svc = services.get('file_svc')
         self.data_svc = services.get('data_svc')
@@ -502,6 +507,11 @@ class BuildService(BaseService):
         Caldera does not use its payloads.
         """
         def refuse(error):
+            """Stop the search for links because of an error, unless it only says that a path leads nowhere or is too long.
+
+            :param error: OSError with the path in its filename
+            :raises OSError: With the path, the reason and the commands that repair the folder
+            """
             # Caldera cannot use a path that leads nowhere or is too long either
             if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
                 raise OSError('cannot look for links in {} ({}). {}'.format(
